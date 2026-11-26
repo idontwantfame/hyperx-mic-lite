@@ -24,6 +24,8 @@ mod paths;
 #[cfg(windows)]
 mod service;
 mod startup;
+#[cfg(test)]
+mod test_support;
 mod time;
 mod tray;
 
