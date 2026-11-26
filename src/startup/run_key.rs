@@ -34,6 +34,11 @@ pub(super) fn uninstall() -> Result<bool, String> {
     }
 }
 
+/// Never: Windows starts a `Run` entry once per sign-in and never relaunches it.
+pub(super) fn launched_by_removed_entry() -> bool {
+    false
+}
+
 pub(super) fn installed_command() -> Result<Option<String>, String> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let run_key = hkcu

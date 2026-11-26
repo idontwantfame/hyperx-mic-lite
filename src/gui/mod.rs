@@ -114,6 +114,11 @@ pub(crate) struct MicLiteApp {
     /// Bumped each time a new snapshot is applied, so the notice cache can invalidate
     /// without hashing the whole snapshot.
     device_generation: u64,
+    /// The command the login item runs, `None` when there is none. The OS entry is the only
+    /// record of the choice, so this is read from it rather than from the config.
+    login_item: Option<String>,
+    /// Why the last change to the login item failed, shown under its checkbox.
+    login_item_error: Option<String>,
 }
 
 impl MicLiteApp {
@@ -223,6 +228,8 @@ impl MicLiteApp {
             device_watcher: DeviceWatcher::start(),
             devices,
             device_generation: 0,
+            login_item: read_login_item(),
+            login_item_error: None,
         };
         app.refresh_status();
         if app.mute_on_app_start {
@@ -317,6 +324,14 @@ fn outside_event_loop<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     });
     #[cfg(not(target_os = "macos"))]
     work()
+}
+
+/// The installed login item's command; an unreadable one is logged and shown as off.
+fn read_login_item() -> Option<String> {
+    crate::startup::login_item_command().unwrap_or_else(|error| {
+        log_event("warn", "startup.gui.status.error", &[("message", error)]);
+        None
+    })
 }
 
 fn notice_color(severity: NoticeSeverity) -> egui::Color32 {

@@ -42,6 +42,8 @@ pub(crate) struct TrayState {
     pub(crate) lighting_on: bool,
     /// The whole-mic effect, or `None` in split mode, where each half runs its own.
     pub(crate) effect: Option<Effect>,
+    /// Whether the login item is installed.
+    pub(crate) start_at_login: bool,
 }
 
 impl TrayState {
@@ -97,6 +99,7 @@ pub(crate) enum TrayCommand {
     ToggleMute,
     ToggleLighting,
     SelectEffect(Effect),
+    ToggleStartAtLogin,
 }
 
 /// What a menu item asks for.
@@ -154,6 +157,7 @@ mod tests {
             muted,
             lighting_on: false,
             effect: Some(Effect::Wave),
+            start_at_login: false,
         }
     }
 

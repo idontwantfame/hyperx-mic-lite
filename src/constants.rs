@@ -28,6 +28,8 @@ pub(crate) const TRAY_MENU_EXIT: usize = 1002;
 pub(crate) const TRAY_MENU_MUTE: usize = 1003;
 #[cfg(windows)]
 pub(crate) const TRAY_MENU_LIGHTING: usize = 1004;
+#[cfg(windows)]
+pub(crate) const TRAY_MENU_START_AT_LOGIN: usize = 1005;
 /// The tray menu's effect entries take this id plus their index in `Effect::ALL`.
 #[cfg(windows)]
 pub(crate) const TRAY_MENU_EFFECT_BASE: usize = 1100;

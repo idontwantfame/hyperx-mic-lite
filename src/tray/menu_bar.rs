@@ -12,12 +12,13 @@ use super::{
     LIGHTS_ON_LABEL, MenuAction, TrayCommand, TrayState,
     glyph::{GLYPH_SIZE, glyph_part, muted_glyph_part},
 };
-use crate::{logging::log_event, model::Effect};
+use crate::{logging::log_event, model::Effect, startup::START_AT_LOGIN_LABEL};
 
 const MENU_OPEN_ID: &str = "open";
 const MENU_QUIT_ID: &str = "quit";
 const MENU_MUTE_ID: &str = "mute";
 const MENU_LIGHTING_ID: &str = "lighting";
+const MENU_START_AT_LOGIN_ID: &str = "start-at-login";
 const EFFECT_ID_PREFIX: &str = "effect:";
 
 fn effect_id(effect: Effect) -> String {
@@ -31,6 +32,7 @@ fn menu_action(id: &str) -> Option<MenuAction> {
         MENU_QUIT_ID => Some(MenuAction::Quit),
         MENU_MUTE_ID => Some(MenuAction::Command(TrayCommand::ToggleMute)),
         MENU_LIGHTING_ID => Some(MenuAction::Command(TrayCommand::ToggleLighting)),
+        MENU_START_AT_LOGIN_ID => Some(MenuAction::Command(TrayCommand::ToggleStartAtLogin)),
         _ => id
             .strip_prefix(EFFECT_ID_PREFIX)
             .and_then(|name| {
@@ -49,6 +51,7 @@ struct MenuItems {
     lighting: CheckMenuItem,
     effect_menu: Submenu,
     effects: Vec<(Effect, CheckMenuItem)>,
+    start_at_login: CheckMenuItem,
 }
 
 pub(crate) struct TrayHandle {
@@ -116,7 +119,14 @@ impl TrayHandle {
         for (effect, item) in &items.effects {
             item.set_checked(state.effect == Some(*effect));
         }
+        items.start_at_login.set_checked(state.start_at_login);
         self.shown = Some(state.clone());
+    }
+
+    /// Apply the next state even if it matches the one shown. A check item ticks itself when
+    /// clicked, so after a choice that failed the menu is wrong until it is applied again.
+    pub(crate) fn force_refresh(&mut self) {
+        self.shown = None;
     }
 }
 
@@ -134,6 +144,13 @@ fn build_menu_bar_item() -> Result<(TrayIcon, MenuItems), String> {
                 (effect, item)
             })
             .collect(),
+        start_at_login: CheckMenuItem::with_id(
+            MENU_START_AT_LOGIN_ID,
+            START_AT_LOGIN_LABEL,
+            true,
+            false,
+            None,
+        ),
     };
     for (_, item) in &items.effects {
         items
@@ -152,6 +169,7 @@ fn build_menu_bar_item() -> Result<(TrayIcon, MenuItems), String> {
         &items.lighting,
         &items.effect_menu,
         &PredefinedMenuItem::separator(),
+        &items.start_at_login,
         &open,
         &quit,
     ])
@@ -201,6 +219,10 @@ mod tests {
             Some(MenuAction::Command(TrayCommand::SelectEffect(
                 Effect::VuMeter
             )))
+        );
+        assert_eq!(
+            menu_action(MENU_START_AT_LOGIN_ID),
+            Some(MenuAction::Command(TrayCommand::ToggleStartAtLogin))
         );
         assert_eq!(menu_action("effect:unknown"), None);
     }

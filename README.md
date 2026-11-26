@@ -176,7 +176,7 @@ When Home Assistant discovery is enabled, the app publishes MQTT discovery entit
 
 ## Startup
 
-Per-user GUI startup does not need admin:
+Turn startup on or off from **Settings → Start at login** (**Start with Windows** on Windows) or from the same entry in the tray / menu bar menu. Hovering the checkbox shows which program the login item starts. The same per-user entry is available from the command line and does not need admin:
 
 ```powershell
 .\target\release\hyperx-mic-lite.exe startup install
@@ -187,7 +187,13 @@ Per-user GUI startup does not need admin:
 
 Default startup mode is minimized. Use `--normal` to open visibly at login.
 
-On Windows this writes the per-user `Run` registry key. On macOS it writes the LaunchAgent `~/Library/LaunchAgents/local.hyperx-mic-lite.gui.plist`, which launches whichever binary ran `startup install`, so run it from the app bundle you intend to keep. Both take effect at the next login.
+On Windows this writes the per-user `Run` registry key. On macOS it writes the LaunchAgent `~/Library/LaunchAgents/local.hyperx-mic-lite.gui.plist`, which launches whichever binary turned it on, so do that from the app bundle you intend to keep. Both take effect at the next login.
+
+The checkbox and the menu entry always set up the minimized form, for the binary that is running; use the command line for `--normal`.
+
+On macOS the LaunchAgent also relaunches the app if it crashes (at most every 30 seconds), but not after you choose Quit. Turning startup off takes effect for this too right away, even though launchd keeps the job loaded until logout: a relaunch of a removed login item quits at once. A LaunchAgent written by an older version lacks the relaunch; turn startup off and on again to rewrite it.
+
+A crash writes a report with a backtrace to the `crashes` folder in the app data directory (see [Diagnostics And Logs](#diagnostics-and-logs)); the newest 20 are kept.
 
 ## Windows Service
 

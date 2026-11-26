@@ -267,6 +267,10 @@ pub(crate) fn run_gui(args: &[String]) {
         eprintln!("Usage: hyperx-mic-lite gui [--start-minimized]");
         process::exit(2);
     }
+    if crate::startup::launched_by_removed_login_item() {
+        log_event("info", "gui.start.skipped.login_item_removed", &[]);
+        return;
+    }
     log_event("info", "gui.start", &[]);
     if let Err(error) = init_hid_on_this_thread() {
         log_event(

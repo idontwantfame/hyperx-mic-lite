@@ -3,6 +3,9 @@
 //! launchd loads every plist in `~/Library/LaunchAgents` when the user logs in, and
 //! `RunAtLoad` starts the GUI then. Like the Windows `Run` key, installing takes effect at
 //! the next login rather than starting anything now.
+//!
+//! `KeepAlive` relaunches the GUI when it exits with a failure, such as a panic, and leaves
+//! it closed when the user quits it, which exits with success.
 
 use std::{
     fs, io,
@@ -12,6 +15,10 @@ use std::{
 
 use super::display_command;
 use crate::{constants::LAUNCH_AGENT_LABEL, paths::home_dir};
+
+/// Shortest time between two launches. A GUI that has run longer is relaunched at once; one
+/// that fails as it starts is retried at this pace rather than launchd's default 10 seconds.
+const RELAUNCH_THROTTLE_SECONDS: u32 = 30;
 
 pub(super) fn install(executable: &Path, arguments: &[&str]) -> Result<(), String> {
     if is_translocated(executable) {
@@ -43,6 +50,24 @@ pub(super) fn installed_command() -> Result<Option<String>, String> {
         .split_first()
         .ok_or_else(|| format!("{} has an empty ProgramArguments list", path.display()))?;
     Ok(Some(display_command(executable, rest)))
+}
+
+/// Whether launchd started this process for a LaunchAgent that has since been deleted.
+///
+/// Deleting the plist does not unload the job launchd loaded at login, and `KeepAlive` keeps
+/// relaunching the GUI after a failed exit until logout. Such a launch should exit at once,
+/// with success, which ends the relaunching. Unloading the job (`launchctl bootout`) is no
+/// alternative: it also kills the GUI that launchd started.
+pub(super) fn launched_by_removed_entry() -> bool {
+    let service_name = std::env::var("XPC_SERVICE_NAME").ok();
+    let agent_exists = agent_path().is_ok_and(|path| path.exists());
+    launched_by_removed(service_name.as_deref(), agent_exists)
+}
+
+/// launchd names the job it started in `XPC_SERVICE_NAME`; other launches carry another
+/// name or none.
+fn launched_by_removed(service_name: Option<&str>, agent_exists: bool) -> bool {
+    service_name == Some(LAUNCH_AGENT_LABEL) && !agent_exists
 }
 
 /// Whether Gatekeeper is running a quarantined app from a randomized read-only mount,
@@ -120,6 +145,13 @@ fn render_agent_plist(label: &str, program_arguments: &[String]) -> String {
 {arguments}    </array>
     <key>RunAtLoad</key>
     <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>{RELAUNCH_THROTTLE_SECONDS}</integer>
     <key>ProcessType</key>
     <string>Interactive</string>
     <key>LimitLoadToSessionType</key>
@@ -143,32 +175,21 @@ fn xml_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    /// A fresh directory under the system temp dir, removed when dropped.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            static COUNTER: AtomicU32 = AtomicU32::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "hyperx-launch-agent-test-{}-{}",
-                std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_support::TempDir;
 
     fn arguments(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    /// One scalar plist value read back by `plutil`, as text (`false`, `30`).
+    fn plist_value(path: &Path, key: &str) -> String {
+        let output = Command::new("/usr/bin/plutil")
+            .args(["-extract", key, "raw", "-o", "-"])
+            .arg(path)
+            .output()
+            .expect("run plutil");
+        assert!(output.status.success(), "plutil could not read {key}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
     #[test]
@@ -177,6 +198,34 @@ mod tests {
         assert!(plist.contains("<key>Label</key>\n    <string>local.test</string>"));
         assert!(plist.contains("<string>/bin/app</string>\n        <string>gui</string>"));
         assert!(plist.contains("<key>RunAtLoad</key>\n    <true/>"));
+    }
+
+    #[test]
+    fn agent_relaunches_the_gui_after_a_crash_but_not_after_quit() {
+        let dir = TempDir::new();
+        let path = dir.path().join("agent.plist");
+
+        write_agent(&path, &arguments(&["/bin/app", "gui"])).expect("write agent");
+
+        assert_eq!(plist_value(&path, "KeepAlive.SuccessfulExit"), "false");
+        assert_eq!(
+            plist_value(&path, "ThrottleInterval"),
+            RELAUNCH_THROTTLE_SECONDS.to_string()
+        );
+    }
+
+    #[test]
+    fn only_a_launch_by_the_removed_agent_is_turned_away() {
+        // launchd still relaunching the job after the plist was deleted.
+        assert!(launched_by_removed(Some(LAUNCH_AGENT_LABEL), false));
+        // The normal launch at login.
+        assert!(!launched_by_removed(Some(LAUNCH_AGENT_LABEL), true));
+        // Opened from Finder or a terminal with startup turned off.
+        assert!(!launched_by_removed(
+            Some("application.local.hyperx-mic-lite.1234.5678"),
+            false
+        ));
+        assert!(!launched_by_removed(None, false));
     }
 
     #[test]
@@ -202,7 +251,7 @@ mod tests {
     #[test]
     fn written_agent_reads_back_with_the_same_arguments() {
         let dir = TempDir::new();
-        let path = dir.0.join("LaunchAgents").join("agent.plist");
+        let path = dir.path().join("LaunchAgents").join("agent.plist");
         let written = arguments(&[
             "/Applications/HyperX Mic Lite.app/Contents/MacOS/hyperx-mic-lite",
             "gui",
@@ -217,7 +266,7 @@ mod tests {
     #[test]
     fn removing_reports_whether_an_agent_existed() {
         let dir = TempDir::new();
-        let path = dir.0.join("agent.plist");
+        let path = dir.path().join("agent.plist");
         write_agent(&path, &arguments(&["/bin/app"])).expect("write agent");
 
         assert_eq!(remove_agent(&path), Ok(true));

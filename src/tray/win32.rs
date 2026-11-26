@@ -41,10 +41,11 @@ use super::{
 use crate::{
     constants::{
         TRAY_MENU_EFFECT_BASE, TRAY_MENU_EXIT, TRAY_MENU_LIGHTING, TRAY_MENU_MUTE, TRAY_MENU_OPEN,
-        TRAY_UID,
+        TRAY_MENU_START_AT_LOGIN, TRAY_UID,
     },
     logging::log_event,
     model::Effect,
+    startup::START_AT_LOGIN_LABEL,
 };
 
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 17;
@@ -114,6 +115,13 @@ impl TrayHandle {
             );
         }
     }
+
+    /// Hand over the next state even if it matches the last one. The menu is rebuilt from
+    /// the state on every right-click, so this only matters for parity with macOS, where a
+    /// check item ticks itself when clicked.
+    pub(crate) fn force_refresh(&mut self) {
+        self.shown = None;
+    }
 }
 
 /// What the menu entry with `id` asks for.
@@ -123,6 +131,7 @@ fn menu_action(id: usize) -> Option<MenuAction> {
         TRAY_MENU_EXIT => Some(MenuAction::Quit),
         TRAY_MENU_MUTE => Some(MenuAction::Command(TrayCommand::ToggleMute)),
         TRAY_MENU_LIGHTING => Some(MenuAction::Command(TrayCommand::ToggleLighting)),
+        TRAY_MENU_START_AT_LOGIN => Some(MenuAction::Command(TrayCommand::ToggleStartAtLogin)),
         _ => id
             .checked_sub(TRAY_MENU_EFFECT_BASE)
             .and_then(|index| Effect::ALL.get(index).copied())
@@ -444,6 +453,12 @@ fn fill_tray_menu(menu: HMENU, state: Option<&TrayState>) -> windows::core::Resu
         )?;
         append_effect_submenu(menu, state)?;
         append_separator(menu)?;
+        append_item(
+            menu,
+            checked(state.start_at_login),
+            TRAY_MENU_START_AT_LOGIN,
+            START_AT_LOGIN_LABEL,
+        )?;
     }
     append_item(menu, MF_STRING, TRAY_MENU_OPEN, "Open")?;
     append_item(menu, MF_STRING, TRAY_MENU_EXIT, "Exit")?;
@@ -507,6 +522,10 @@ mod tests {
             menu_action(TRAY_MENU_LIGHTING),
             Some(MenuAction::Command(TrayCommand::ToggleLighting))
         );
+        assert_eq!(
+            menu_action(TRAY_MENU_START_AT_LOGIN),
+            Some(MenuAction::Command(TrayCommand::ToggleStartAtLogin))
+        );
     }
 
     #[test]
@@ -522,7 +541,7 @@ mod tests {
     #[test]
     fn unknown_menu_ids_do_nothing() {
         assert_eq!(menu_action(0), None);
-        assert_eq!(menu_action(TRAY_MENU_LIGHTING + 1), None);
+        assert_eq!(menu_action(TRAY_MENU_START_AT_LOGIN + 1), None);
         assert_eq!(menu_action(TRAY_MENU_EFFECT_BASE + Effect::ALL.len()), None);
     }
 

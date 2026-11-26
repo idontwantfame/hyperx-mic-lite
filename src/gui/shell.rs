@@ -13,6 +13,7 @@ use crate::{
     logging::log_event,
     model::HidEvent,
     paths::log_file_path,
+    startup::START_AT_LOGIN_LABEL,
     tray::{TrayCommand, TrayHandle, TrayState},
 };
 
@@ -75,6 +76,7 @@ impl MicLiteApp {
             muted: self.is_muted(),
             lighting_on: self.lighting_cancel.is_some(),
             effect: (!self.lighting.split_layers).then_some(self.lighting.effect),
+            start_at_login: self.login_item.is_some(),
         }
     }
 
@@ -102,6 +104,32 @@ impl MicLiteApp {
                 self.lighting.split_layers = false;
                 self.save_config_snapshot();
                 self.apply_lighting_to_microphone();
+            }
+            TrayCommand::ToggleStartAtLogin => self.set_login_item(self.login_item.is_none()),
+        }
+        // The clicked check item has already ticked itself; if the choice failed, the next
+        // state matches the one shown and would not untick it without this.
+        if let Some(tray) = self.tray_handle.as_mut() {
+            tray.force_refresh();
+        }
+    }
+
+    /// Install or remove the login item, then show what is actually installed now.
+    pub(super) fn set_login_item(&mut self, enabled: bool) {
+        let result = crate::startup::set_login_item(enabled)
+            .and_then(|()| crate::startup::login_item_command());
+        match result {
+            Ok(command) => {
+                self.login_item = command;
+                self.login_item_error = None;
+            }
+            Err(error) => {
+                log_event(
+                    "error",
+                    "startup.gui.toggle.error",
+                    &[("message", error.clone())],
+                );
+                self.login_item_error = Some(error);
             }
         }
     }
@@ -238,6 +266,7 @@ impl MicLiteApp {
         {
             self.save_config_snapshot();
         }
+        self.ui_login_item_toggle(ui);
         ui.separator();
         section_label(ui, "INTEGRATIONS");
         let mqtt_label = if self.mqtt_config.enabled {
@@ -274,6 +303,23 @@ impl MicLiteApp {
             "Revision {}",
             option_env!("HYPERX_BUILD_REVISION").unwrap_or("unknown")
         ));
+    }
+
+    /// The login-item checkbox. It shows what is installed, so a refused change leaves it as
+    /// it was, with the reason underneath; hovering names the program the item starts.
+    fn ui_login_item_toggle(&mut self, ui: &mut egui::Ui) {
+        let mut enabled = self.login_item.is_some();
+        let response = ui.checkbox(&mut enabled, START_AT_LOGIN_LABEL);
+        let response = match &self.login_item {
+            Some(command) => response.on_hover_text(format!("Runs {command}")),
+            None => response,
+        };
+        if response.changed() {
+            self.set_login_item(enabled);
+        }
+        if let Some(error) = &self.login_item_error {
+            ui.label(egui::RichText::new(error).small().color(theme::ERROR));
+        }
     }
 
     fn export_config_action(&mut self) {
