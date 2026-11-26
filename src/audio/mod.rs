@@ -330,13 +330,34 @@ pub(crate) fn start_audio_peak_monitor() -> Result<AudioPeakMonitor, String> {
 /// intermittently with RPC_E_CHANGED_MODE; the exact trigger was never pinned down, but a
 /// concrete device does not use that code path at all.
 fn quadcast_input_device() -> Result<cpal::Device, String> {
-    cpal::default_host()
+    let devices = cpal::default_host()
         .input_devices()
-        .map_err(|error| error.to_string())?
-        // cpal exposes the endpoint's friendly name through `Display`, the same string the
-        // platform enumeration in this module matches on.
-        .find(|device| is_quadcast_device_name(&device.to_string()))
+        .map_err(|error| error.to_string())?;
+    first_quadcast_device(devices, capture_device_name)
         .ok_or_else(|| "HyperX QuadCast S is not available as a capture device.".to_string())
+}
+
+/// The endpoint's friendly name, the same string the platform enumeration in this module
+/// matches on, or `None` when it cannot be read.
+///
+/// Never `to_string()`: cpal's `Display` reports a failed read as a formatting error, which
+/// `to_string()` turns into a panic, and an unplugged mic fails exactly that read while it
+/// is still listed. That panic closed the GUI.
+fn capture_device_name(device: &cpal::Device) -> Option<String> {
+    device
+        .description()
+        .ok()
+        .map(|description| description.name().to_string())
+}
+
+/// The first device named like a QuadCast S, skipping any whose name cannot be read.
+fn first_quadcast_device<D>(
+    devices: impl IntoIterator<Item = D>,
+    name_of: impl Fn(&D) -> Option<String>,
+) -> Option<D> {
+    devices
+        .into_iter()
+        .find(|device| name_of(device).is_some_and(|name| is_quadcast_device_name(&name)))
 }
 
 /// Build a peak monitor that publishes into an existing `peak_bits` cell.
@@ -614,12 +635,17 @@ mod tests {
             // physical endpoints with "Remote Audio" and the mic is genuinely unreachable.
             let seen = cpal::default_host()
                 .input_devices()
-                .map(|devices| devices.map(|d| d.to_string()).collect::<Vec<_>>())
+                .map(|devices| {
+                    devices
+                        .map(|device| capture_device_name(&device))
+                        .collect::<Vec<_>>()
+                })
                 .unwrap_or_default();
             panic!("{error} capture devices visible to this session: {seen:?}")
         });
-        println!("resolved capture device: {device}");
-        assert!(is_quadcast_device_name(&device.to_string()));
+        let name = capture_device_name(&device);
+        println!("resolved capture device: {name:?}");
+        assert!(name.is_some_and(|name| is_quadcast_device_name(&name)));
 
         // Open, drop, reopen: a replug drives exactly this cycle, and the previous
         // default-device handle is what failed partway through it.
@@ -631,6 +657,31 @@ mod tests {
             assert!(!monitor.failed(), "attempt {attempt} errored the stream");
             println!("attempt {attempt}: peak={:.4}", monitor.peak());
         }
+    }
+
+    #[test]
+    fn devices_whose_name_cannot_be_read_are_skipped() {
+        // An unplugged device fails its name query while it is still listed. Reading the
+        // name through cpal's `Display` turned that into a panic that closed the GUI.
+        let devices = [
+            None,
+            Some("MacBook Pro Microphone"),
+            None,
+            Some("HyperX QuadCast S"),
+        ];
+
+        let found = first_quadcast_device(devices, |device| device.map(str::to_string));
+
+        assert_eq!(found, Some(Some("HyperX QuadCast S")));
+    }
+
+    #[test]
+    fn no_device_is_found_when_no_name_can_be_read() {
+        let devices = [None::<&str>, None];
+
+        let found = first_quadcast_device(devices, |device| device.map(str::to_string));
+
+        assert_eq!(found, None);
     }
 
     #[test]
