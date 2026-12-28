@@ -9,9 +9,11 @@ use std::{
     mem, ptr,
     sync::{
         Mutex, PoisonError,
-        atomic::{AtomicPtr, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread,
+    time::Duration,
 };
 
 use windows::Win32::{
@@ -24,11 +26,12 @@ use windows::Win32::{
         },
         WindowsAndMessaging::{
             AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-            DispatchMessageW, GetCursorPos, GetMessageW, HICON, HMENU, IDI_APPLICATION, LoadIconW,
-            MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
-            PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetMenuDefaultItem,
-            TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
-            WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
+            DispatchMessageW, GetCursorPos, GetMessageW, HICON, HMENU, IDI_APPLICATION, KillTimer,
+            LoadIconW, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+            MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+            SetForegroundWindow, SetMenuDefaultItem, SetTimer, TPM_LEFTALIGN, TPM_RETURNCMD,
+            TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
+            WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
         },
     },
 };
@@ -37,6 +40,7 @@ use windows::core::PCWSTR;
 use super::{
     LIGHTS_ON_LABEL, MenuAction, TrayCommand, TrayState,
     glyph::{GLYPH_SIZE, GlyphPart, glyph_part, muted_glyph_part},
+    presence::IconPresence,
 };
 use crate::{
     constants::{
@@ -51,6 +55,12 @@ use crate::{
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 17;
 /// Posted by `update` to wake the tray thread after a state change.
 const TRAY_STATE_MESSAGE: u32 = WM_APP + 18;
+/// Posted by the window proc once a new taskbar, which knows none of the old icons, is there.
+const TRAY_NEW_TASKBAR_MESSAGE: u32 = WM_APP + 19;
+const TRAY_RETRY_TIMER: usize = 1;
+const TRAY_RETRY_INTERVAL_MS: u32 = 2_000;
+/// How long leaving the app waits for the icon to be removed.
+const TRAY_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 /// The tooltip until the GUI reports the first state.
 const APP_TOOLTIP: &str = "HyperX Mic Lite";
 
@@ -61,6 +71,10 @@ const STAND_GREY: [u8; 3] = [210, 214, 218];
 
 /// The tray thread's hidden window, null until it exists and again once it is destroyed.
 static TRAY_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+/// The number of the message that Explorer broadcasts when it has created a taskbar.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// Set while the icon could not be added, so nothing would bring a hidden window back.
+static ICON_MISSING: AtomicBool = AtomicBool::new(false);
 /// The state last passed to `update`, which the icon shows and the menu is built from.
 static LATEST_STATE: Mutex<Option<TrayState>> = Mutex::new(None);
 
@@ -75,16 +89,29 @@ pub(crate) struct TrayHandle {
     /// The state last handed to the tray thread, so an unchanged state costs nothing per
     /// tick.
     shown: Option<TrayState>,
+    /// Disconnects when the tray thread ends.
+    thread_end: Receiver<()>,
 }
 
 impl TrayHandle {
     pub(crate) fn start() -> Self {
-        thread::spawn(|| {
+        let (running, thread_end) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            let _running = running;
             if let Err(error) = run_tray_message_loop() {
+                ICON_MISSING.store(true, Ordering::SeqCst);
                 log_event("warn", "tray.start.error", &[("message", error)]);
             }
         });
-        Self { shown: None }
+        Self {
+            shown: None,
+            thread_end,
+        }
+    }
+
+    /// Whether the icon is there to bring a hidden window back.
+    pub(crate) fn is_reachable(&self) -> bool {
+        !ICON_MISSING.load(Ordering::SeqCst)
     }
 
     /// Bring the icon, tooltip and menu in line with `state`.
@@ -103,17 +130,7 @@ impl TrayHandle {
         if window.is_null() {
             return;
         }
-        // SAFETY: PostMessageW only queues the message, takes no pointers, and fails cleanly
-        // if the window has been destroyed in the meantime.
-        if let Err(error) =
-            unsafe { PostMessageW(Some(HWND(window)), TRAY_STATE_MESSAGE, WPARAM(0), LPARAM(0)) }
-        {
-            log_event(
-                "warn",
-                "tray.state.error",
-                &[("message", error.to_string())],
-            );
-        }
+        post_to_tray(HWND(window), TRAY_STATE_MESSAGE);
     }
 
     /// Hand over the next state even if it matches the last one. The menu is rebuilt from
@@ -121,6 +138,30 @@ impl TrayHandle {
     /// check item ticks itself when clicked.
     pub(crate) fn force_refresh(&mut self) {
         self.shown = None;
+    }
+}
+
+impl Drop for TrayHandle {
+    /// Take the icon out of the notification area. Windows does not do it when the process
+    /// ends, but only once the pointer moves over the icon.
+    fn drop(&mut self) {
+        let window = TRAY_WINDOW.load(Ordering::SeqCst);
+        if window.is_null() {
+            return;
+        }
+        post_to_tray(HWND(window), WM_CLOSE);
+        if let Err(RecvTimeoutError::Timeout) = self.thread_end.recv_timeout(TRAY_STOP_TIMEOUT) {
+            log_event("warn", "tray.stop.timeout", &[]);
+        }
+    }
+}
+
+/// Queue a message without data for the tray thread.
+fn post_to_tray(window: HWND, message: u32) {
+    // SAFETY: PostMessageW only queues the message, takes no pointers, and fails cleanly if
+    // the window has been destroyed in the meantime.
+    if let Err(error) = unsafe { PostMessageW(Some(window), message, WPARAM(0), LPARAM(0)) } {
+        log_event("warn", "tray.post.error", &[("message", error.to_string())]);
     }
 }
 
@@ -167,6 +208,8 @@ fn run_tray_message_loop() -> Result<(), String> {
                 }
                 WM_RBUTTONUP => {
                     show_tray_menu(hwnd);
+                    // The open menu has a message loop of its own, which drops updates.
+                    post_to_tray(hwnd, TRAY_STATE_MESSAGE);
                     LRESULT(0)
                 }
                 _ => LRESULT(0),
@@ -185,6 +228,11 @@ fn run_tray_message_loop() -> Result<(), String> {
                 unsafe {
                     PostQuitMessage(0);
                 }
+                LRESULT(0)
+            }
+            // Sent straight to this function, so the message loop never sees it.
+            _ if message == TASKBAR_CREATED.load(Ordering::SeqCst) => {
+                post_to_tray(hwnd, TRAY_NEW_TASKBAR_MESSAGE);
                 LRESULT(0)
             }
             // SAFETY: forwards the OS-supplied hwnd/message/wparam/lparam unchanged to the
@@ -211,6 +259,8 @@ fn run_tray_message_loop() -> Result<(), String> {
         return Err("RegisterClassW failed for tray window.".to_string());
     }
 
+    // Known before the window exists, so its first messages are compared with the real number.
+    TASKBAR_CREATED.store(taskbar_created_message(), Ordering::SeqCst);
     // SAFETY: class_name and window_name are null-terminated UTF-16 buffers that outlive the
     // call, and the class named by class_name was registered above with a valid window proc.
     let hwnd = unsafe {
@@ -233,19 +283,49 @@ fn run_tray_message_loop() -> Result<(), String> {
     let icons = TrayIcons::create()?;
     // Published before the icon reads the state; see `TrayHandle::update`.
     TRAY_WINDOW.store(hwnd.0, Ordering::SeqCst);
-    notify_tray(NIM_ADD, hwnd, &icons)?;
     log_event("info", "tray.start", &[]);
+    run_message_loop(TrayIcon {
+        hwnd,
+        icons,
+        presence: IconPresence::default(),
+    });
+    log_event("info", "tray.stop", &[]);
+    Ok(())
+}
 
+/// The number Windows has given to "TaskbarCreated", or one that no message has if that
+/// failed; the icon is then not added again when Explorer restarts.
+fn taskbar_created_message() -> u32 {
+    let name = wide_null("TaskbarCreated");
+    // SAFETY: name is a null-terminated UTF-16 buffer that outlives the call.
+    match unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) } {
+        0 => {
+            log_event("warn", "tray.taskbar_message.error", &[]);
+            u32::MAX
+        }
+        message => message,
+    }
+}
+
+fn run_message_loop(mut icon: TrayIcon) {
+    icon.refresh();
     let mut message = MSG::default();
     // SAFETY: message is a valid MSG out-param owned by this frame; a None HWND filter is
     // explicitly allowed and retrieves messages for any window on this thread.
     while unsafe { GetMessageW(&mut message, None, 0, 0).into() } {
-        // Handled here rather than in the window proc, which cannot reach the icons.
-        if message.message == TRAY_STATE_MESSAGE {
-            if let Err(error) = notify_tray(NIM_MODIFY, hwnd, &icons) {
-                log_event("warn", "tray.icon.error", &[("message", error)]);
+        // Handled here rather than in the window proc, which cannot reach the icon.
+        match message.message {
+            TRAY_STATE_MESSAGE | WM_TIMER => {
+                icon.refresh();
+                continue;
             }
-            continue;
+            TRAY_NEW_TASKBAR_MESSAGE => {
+                log_event("info", "tray.new_taskbar", &[]);
+                icon.presence = IconPresence::default();
+                icon.refresh();
+                continue;
+            }
+            _ => {}
         }
         // SAFETY: message was just filled in by the successful GetMessageW call above.
         unsafe {
@@ -253,8 +333,65 @@ fn run_tray_message_loop() -> Result<(), String> {
             DispatchMessageW(&message);
         }
     }
-    log_event("info", "tray.stop", &[]);
-    Ok(())
+}
+
+/// The icon in the notification area, owned by the tray thread.
+struct TrayIcon {
+    hwnd: HWND,
+    icons: TrayIcons,
+    presence: IconPresence,
+}
+
+impl TrayIcon {
+    /// Show the latest state, adding the icon if it is not there. After a failure a timer
+    /// brings this back until it works.
+    fn refresh(&mut self) {
+        let was_shown = self.presence.is_shown();
+        let result = if was_shown {
+            notify_tray(NIM_MODIFY, self.hwnd, &self.icons)
+        } else {
+            // An attempt that timed out may have added the icon all the same, and adding it
+            // twice fails.
+            notify_tray(NIM_ADD, self.hwnd, &self.icons)
+                .or_else(|_| notify_tray(NIM_MODIFY, self.hwnd, &self.icons))
+        };
+        self.presence = self.presence.after_attempt(result.is_ok());
+        let was_missing = ICON_MISSING.swap(self.presence.is_missing(), Ordering::SeqCst);
+        match result {
+            Ok(()) if !was_shown => self.stop_retrying(),
+            Ok(()) => {}
+            Err(error) => {
+                // Not for every attempt while the icon stays away.
+                if was_shown || self.presence.is_missing() != was_missing {
+                    log_event("warn", "tray.icon.error", &[("message", error)]);
+                }
+                self.retry_later();
+            }
+        }
+    }
+
+    /// Start the timer, or start its interval again if it runs.
+    fn retry_later(&self) {
+        // SAFETY: the window belongs to this thread, and without a callback the timer only
+        // queues WM_TIMER for it.
+        let timer = unsafe {
+            SetTimer(
+                Some(self.hwnd),
+                TRAY_RETRY_TIMER,
+                TRAY_RETRY_INTERVAL_MS,
+                None,
+            )
+        };
+        if timer == 0 {
+            log_event("warn", "tray.retry_timer.error", &[]);
+        }
+    }
+
+    fn stop_retrying(&self) {
+        // SAFETY: only names a timer of this thread's window. It fails if there is none, as
+        // when the first attempt worked, which is fine.
+        let _ = unsafe { KillTimer(Some(self.hwnd), TRAY_RETRY_TIMER) };
+    }
 }
 
 /// The two icons the tray switches between, created once and kept for the thread's life.

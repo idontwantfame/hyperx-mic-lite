@@ -1,92 +1,52 @@
 use eframe::egui;
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
-    time::Duration,
-};
 
 use crate::{
     gui_widgets::{
         color_swatch, primary_button, secondary_button, section_label, segmented, value_slider,
     },
-    lighting::{
-        LightingProgram, StreamDuration, live_mute_lighting_color, save_lighting_to_microphone,
-        stream_lighting_program_cancelable, write_solid_lighting_once,
-    },
+    lighting::{LightingEvent, LightingProgram, MuteLight},
     logging::log_event,
     model::{Effect, LightTarget},
 };
 
-use super::{LightingUiEvent, MicLiteApp, NoticeSeverity, UiNotice, notice_color, theme};
+use super::{MicLiteApp, NoticeSeverity, UiNotice, notice_color, theme};
 
 impl MicLiteApp {
-    pub(super) fn apply_live_mute_lighting(&mut self, is_live: bool) {
-        if self.lighting_cancel.is_some() {
-            log_event(
-                "info",
-                "lighting.live_mute.skip_active_stream",
-                &[("live", is_live.to_string())],
-            );
-            return;
+    /// Tell the lights about the mute state when it has changed.
+    pub(super) fn sync_mute_light(&mut self) {
+        if self.lighting_device.is_some() && self.mute_light != self.current_mute_light() {
+            self.send_mute_light();
         }
-        let color = live_mute_lighting_color(is_live);
-        let brightness = self.lighting.brightness;
-        log_event(
-            "info",
-            "lighting.live_mute.apply",
-            &[("live", is_live.to_string())],
-        );
-        thread::spawn(move || {
-            if let Err(error) = write_solid_lighting_once(color, brightness, false) {
-                log_event(
-                    "error",
-                    "lighting.live_mute.error",
-                    &[("message", error.to_string())],
-                );
-            }
-        });
+    }
+
+    /// Tell the lights about the mute state even if it is unchanged, as lights that have
+    /// just been plugged in show something else.
+    pub(super) fn send_mute_light(&mut self) {
+        self.mute_light = self.current_mute_light();
+        self.lighting_worker.show_mute(self.mute_light);
+    }
+
+    fn current_mute_light(&self) -> Option<MuteLight> {
+        self.lighting.live_when_muted.then(|| MuteLight {
+            muted: self.is_muted(),
+            brightness: self.lighting.brightness,
+        })
+    }
+
+    /// Whether the microphone shows the mute colour in place of the effect.
+    pub(super) fn shows_mute_colour(&self) -> bool {
+        self.lighting_run.is_some() && self.mute_light.is_some_and(|mute| mute.muted)
     }
 
     /// The program the current lighting settings describe, exactly as Apply streams it.
     pub(super) fn lighting_program(&self) -> LightingProgram {
-        let colors = if self.lighting.effect == Effect::Solid {
-            self.lighting
-                .colors
-                .get(self.lighting.selected_color)
-                .copied()
-                .map(|color| vec![[color.r(), color.g(), color.b()]])
-                .unwrap_or_else(|| vec![[0, 255, 0]])
-        } else {
-            self.lighting
-                .colors
-                .iter()
-                .map(|color| [color.r(), color.g(), color.b()])
-                .collect()
-        };
-
-        LightingProgram {
-            effect: self.lighting.effect,
-            target: self.lighting.target,
-            split_layers: self.lighting.split_layers,
-            top_effect: self.lighting.top_effect,
-            bottom_effect: self.lighting.bottom_effect,
-            colors,
-            speed: self.lighting.speed,
-            brightness: self.lighting.brightness,
-            // Share the GUI's cell rather than the monitor's own handle, so the effect keeps
-            // reading levels after a replug rebuilds the monitor. When there is no monitor,
-            // pass None so the stream opens its own capture instead.
-            shared_peak_bits: if self.lighting.effect == Effect::VuMeter
-                && self.input_monitor.is_some()
-            {
-                Some(self.input_peak_bits.clone())
-            } else {
-                None
-            },
-        }
+        // Share the GUI's cell rather than the monitor's own handle, so the effect keeps
+        // reading levels after a replug rebuilds the monitor.
+        let level = self
+            .input_monitor
+            .is_some()
+            .then(|| self.input_peak_bits.clone());
+        self.lighting.program(level)
     }
 
     pub(super) fn apply_lighting_to_microphone(&mut self) {
@@ -117,54 +77,24 @@ impl MicLiteApp {
             ],
         );
 
-        let previous_cancel = self.lighting_cancel.take();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.lighting_cancel = Some(cancel.clone());
         self.lighting_stream_wanted = true;
         self.lighting_notice = Some(UiNotice {
             severity: NoticeSeverity::Info,
             message: format!("Applying {} lighting.", program.effect.label()),
         });
-        let sender = self.lighting_event_sender.clone();
-
-        thread::spawn(move || {
-            // Hand off from the previous stream inside the worker so the UI
-            // thread never blocks on the cancellation grace period.
-            if let Some(previous) = previous_cancel {
-                previous.store(true, Ordering::Relaxed);
-                thread::sleep(Duration::from_millis(90));
-            }
-            match stream_lighting_program_cancelable(
-                &program,
-                StreamDuration::Forever,
-                Some(cancel),
-                false,
-            ) {
-                Ok(()) => {
-                    let _ = sender.send(LightingUiEvent::Applied);
-                    log_event(
-                        "info",
-                        "lighting.apply.done",
-                        &[("effect", program.effect.as_config().to_string())],
-                    );
-                }
-                Err(error) => {
-                    let message = error.to_string();
-                    let _ = sender.send(LightingUiEvent::ApplyFailed(message.clone()));
-                    log_event("error", "lighting.apply.error", &[("message", message)]);
-                }
-            }
-        });
+        self.lighting_run = Some(self.lighting_worker.show(program));
     }
 
     /// Stop the running stream at the user's request.
     pub(super) fn stop_lighting_stream(&mut self) {
-        if let Some(cancel) = &self.lighting_cancel {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        self.lighting_cancel = None;
+        self.lighting_worker.stop();
+        self.lighting_run = None;
         // Explicit stop, so do not bring the stream back on the next reconnect.
         self.lighting_stream_wanted = false;
+        self.lighting_notice = Some(UiNotice {
+            severity: NoticeSeverity::Info,
+            message: "Lighting stopped.".to_string(),
+        });
         log_event("info", "lighting.apply.stop", &[]);
     }
 
@@ -182,18 +112,51 @@ impl MicLiteApp {
             severity: NoticeSeverity::Info,
             message: "Saving lighting to microphone memory.".to_string(),
         });
-        let sender = self.lighting_event_sender.clone();
-        thread::spawn(move || match save_lighting_to_microphone(false) {
-            Ok(()) => {
-                let _ = sender.send(LightingUiEvent::Saved);
-                log_event("info", "lighting.save.done", &[]);
+        self.lighting_worker.save();
+    }
+
+    pub(super) fn drain_lighting_events(&mut self) {
+        while let Some(event) = self.lighting_worker.try_event() {
+            self.apply_lighting_event(event);
+        }
+    }
+
+    fn apply_lighting_event(&mut self, event: LightingEvent) {
+        let (severity, message) = match event {
+            // About an effect that has been stopped or replaced in the meantime.
+            LightingEvent::Started(run)
+            | LightingEvent::Interrupted(run, _)
+            | LightingEvent::Failed(run, _)
+                if self.lighting_run != Some(run) =>
+            {
+                return;
             }
-            Err(error) => {
-                let message = error.to_string();
-                let _ = sender.send(LightingUiEvent::SaveFailed(message.clone()));
-                log_event("error", "lighting.save.error", &[("message", message)]);
+            LightingEvent::Started(_) => (
+                NoticeSeverity::Good,
+                "Lighting stream is running.".to_string(),
+            ),
+            LightingEvent::Interrupted(_, error) => (
+                NoticeSeverity::Warning,
+                format!("Lighting write failed, trying again: {error}"),
+            ),
+            LightingEvent::Failed(_, error) => {
+                // Still wanted, so it starts again when the lights reappear.
+                self.lighting_run = None;
+                (
+                    NoticeSeverity::Error,
+                    format!("Lighting write failed: {error}"),
+                )
             }
-        });
+            LightingEvent::Saved => (
+                NoticeSeverity::Good,
+                "Lighting saved to microphone memory.".to_string(),
+            ),
+            LightingEvent::SaveFailed(error) => (
+                NoticeSeverity::Error,
+                format!("Persistent save failed: {error}"),
+            ),
+        };
+        self.lighting_notice = Some(UiNotice { severity, message });
     }
 
     /// Effect choice. Split mode replaces the whole-mic effect with one per half, so the
@@ -237,15 +200,12 @@ impl MicLiteApp {
         ui.add_space(10.0);
         if ui
             .checkbox(&mut self.lighting.live_when_muted, "Show mute state")
-            .on_hover_text("Turn the lights green while live and red while muted")
+            .on_hover_text(
+                "Turn the lights red while muted. Without an effect they turn green when you unmute.",
+            )
             .changed()
         {
             self.save_config_snapshot();
-            if self.lighting.live_when_muted
-                && let Some(is_live) = self.status.as_ref().map(|status| !status.muted)
-            {
-                self.apply_live_mute_lighting(is_live);
-            }
         }
     }
 

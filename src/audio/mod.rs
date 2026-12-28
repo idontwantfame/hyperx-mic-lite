@@ -5,7 +5,7 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::{
-    process,
+    fmt, process,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -13,14 +13,22 @@ use std::{
     time::Duration,
 };
 
+// Tests run against `fake`, so in a test build most of the platform backend has no caller.
 #[cfg(target_os = "macos")]
+#[cfg_attr(test, allow(dead_code))]
 mod core_audio;
+#[cfg(test)]
+pub(crate) mod fake;
+mod identity;
 #[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
 mod wasapi;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 use core_audio as backend;
-#[cfg(windows)]
+#[cfg(test)]
+use fake as backend;
+#[cfg(all(windows, not(test)))]
 use wasapi as backend;
 
 pub(crate) use backend::{
@@ -239,7 +247,6 @@ fn percent_to_db((min, max): (f32, f32), percent: u8) -> f32 {
 
 /// Inverse of [`percent_to_db`], clamped so a gain set outside the slider range (for
 /// example from the OS sound settings) still reads back as a valid percentage.
-#[cfg(any(target_os = "macos", test))]
 fn db_to_percent((min, max): (f32, f32), db: f32) -> u8 {
     if max <= min || !db.is_finite() {
         return 0;
@@ -269,6 +276,11 @@ pub(crate) fn set_mic_volume_percent(percent: u8) -> AudioResult<()> {
         );
     }
     result
+}
+
+/// The level a control has on the device now.
+pub(crate) fn audio_control_volume(control: AudioClassControl) -> AudioResult<u8> {
+    backend::read_control_volume(control)
 }
 
 pub(crate) fn set_audio_control_volume(control: AudioClassControl, percent: u8) -> AudioResult<()> {
@@ -307,20 +319,33 @@ fn set_audio_control_mute(control: AudioClassControl, muted: bool) -> AudioResul
     Ok(())
 }
 
-/// Whether an endpoint's friendly name identifies the QuadCast S.
-///
-/// Windows exposes the mic under several vendor spellings depending on the driver
-/// package, so match on any of them rather than one exact string.
-pub(crate) fn is_quadcast_device_name(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.contains("hyperx") || name.contains("quadcast") || name.contains("kingston")
+/// The devices that could be described. One that cannot, such as a device that is being
+/// unplugged, is logged and left out, so that it does not hide the others.
+fn describable<E: fmt::Display>(
+    devices: impl IntoIterator<Item = Result<DeviceInfo, E>>,
+) -> Vec<DeviceInfo> {
+    devices
+        .into_iter()
+        .filter_map(|device| {
+            device
+                .inspect_err(|error| {
+                    log_event(
+                        "warn",
+                        "audio.device.skipped",
+                        &[("message", error.to_string())],
+                    );
+                })
+                .ok()
+        })
+        .collect()
 }
 
 pub(crate) fn start_audio_peak_monitor() -> Result<AudioPeakMonitor, String> {
     start_audio_peak_monitor_with(Arc::new(AtomicU32::new(0.0f32.to_bits())))
 }
 
-/// Locate the QuadCast S among cpal's capture devices.
+/// The QuadCast S among cpal's capture devices: the one with the id the platform backend
+/// gives, so that the meter listens to the device that mute and volume act on.
 ///
 /// Deliberately not `default_input_device()`, for two observed reasons. That handle follows
 /// whatever Windows has promoted to default, so the meter read a foreign microphone whenever
@@ -329,35 +354,28 @@ pub(crate) fn start_audio_peak_monitor() -> Result<AudioPeakMonitor, String> {
 /// rather than `IMMDevice::Activate`, and reopening it in the moments after a replug failed
 /// intermittently with RPC_E_CHANGED_MODE; the exact trigger was never pinned down, but a
 /// concrete device does not use that code path at all.
-fn quadcast_input_device() -> Result<cpal::Device, String> {
+fn quadcast_input_device(endpoint: Option<DeviceInfo>) -> Result<cpal::Device, String> {
+    let not_available = || "HyperX QuadCast S is not available as a capture device.".to_string();
+    let endpoint = endpoint.ok_or_else(not_available)?;
     let devices = cpal::default_host()
         .input_devices()
         .map_err(|error| error.to_string())?;
-    first_quadcast_device(devices, capture_device_name)
-        .ok_or_else(|| "HyperX QuadCast S is not available as a capture device.".to_string())
+    device_with_id(devices, &endpoint.id, |device| {
+        device.id().ok().map(|id| id.id().to_string())
+    })
+    .ok_or_else(not_available)
 }
 
-/// The endpoint's friendly name, the same string the platform enumeration in this module
-/// matches on, or `None` when it cannot be read.
-///
-/// Never `to_string()`: cpal's `Display` reports a failed read as a formatting error, which
-/// `to_string()` turns into a panic, and an unplugged mic fails exactly that read while it
-/// is still listed. That panic closed the GUI.
-fn capture_device_name(device: &cpal::Device) -> Option<String> {
-    device
-        .description()
-        .ok()
-        .map(|description| description.name().to_string())
-}
-
-/// The first device named like a QuadCast S, skipping any whose name cannot be read.
-fn first_quadcast_device<D>(
+/// The device with this id, skipping any whose id cannot be read. An unplugged device fails
+/// that while it is still listed.
+fn device_with_id<D>(
     devices: impl IntoIterator<Item = D>,
-    name_of: impl Fn(&D) -> Option<String>,
+    wanted: &str,
+    id_of: impl Fn(&D) -> Option<String>,
 ) -> Option<D> {
     devices
         .into_iter()
-        .find(|device| name_of(device).is_some_and(|name| is_quadcast_device_name(&name)))
+        .find(|device| id_of(device).as_deref() == Some(wanted))
 }
 
 /// Build a peak monitor that publishes into an existing `peak_bits` cell.
@@ -368,7 +386,15 @@ fn first_quadcast_device<D>(
 pub(crate) fn start_audio_peak_monitor_with(
     peak_bits: Arc<AtomicU32>,
 ) -> Result<AudioPeakMonitor, String> {
-    let device = quadcast_input_device()?;
+    let endpoint =
+        hyperx_endpoint_info(EndpointFlow::Capture).map_err(|error| error.to_string())?;
+    open_peak_monitor(&quadcast_input_device(endpoint)?, peak_bits)
+}
+
+fn open_peak_monitor(
+    device: &cpal::Device,
+    peak_bits: Arc<AtomicU32>,
+) -> Result<AudioPeakMonitor, String> {
     let config = device
         .default_input_config()
         .map_err(|error| error.to_string())?;
@@ -387,16 +413,16 @@ pub(crate) fn start_audio_peak_monitor_with(
             failed.clone(),
         );
         match sample_format {
-            cpal::SampleFormat::F32 => build_peak_stream::<f32>(&device, args),
-            cpal::SampleFormat::F64 => build_peak_stream::<f64>(&device, args),
-            cpal::SampleFormat::I8 => build_peak_stream::<i8>(&device, args),
-            cpal::SampleFormat::I16 => build_peak_stream::<i16>(&device, args),
-            cpal::SampleFormat::I32 => build_peak_stream::<i32>(&device, args),
-            cpal::SampleFormat::I64 => build_peak_stream::<i64>(&device, args),
-            cpal::SampleFormat::U8 => build_peak_stream::<u8>(&device, args),
-            cpal::SampleFormat::U16 => build_peak_stream::<u16>(&device, args),
-            cpal::SampleFormat::U32 => build_peak_stream::<u32>(&device, args),
-            cpal::SampleFormat::U64 => build_peak_stream::<u64>(&device, args),
+            cpal::SampleFormat::F32 => build_peak_stream::<f32>(device, args),
+            cpal::SampleFormat::F64 => build_peak_stream::<f64>(device, args),
+            cpal::SampleFormat::I8 => build_peak_stream::<i8>(device, args),
+            cpal::SampleFormat::I16 => build_peak_stream::<i16>(device, args),
+            cpal::SampleFormat::I32 => build_peak_stream::<i32>(device, args),
+            cpal::SampleFormat::I64 => build_peak_stream::<i64>(device, args),
+            cpal::SampleFormat::U8 => build_peak_stream::<u8>(device, args),
+            cpal::SampleFormat::U16 => build_peak_stream::<u16>(device, args),
+            cpal::SampleFormat::U32 => build_peak_stream::<u32>(device, args),
+            cpal::SampleFormat::U64 => build_peak_stream::<u64>(device, args),
             other => Err(format!("Unsupported input sample format: {other:?}")),
         }
     };
@@ -607,19 +633,10 @@ fn json_escape(value: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn quadcast_vendor_spellings_are_matched() {
-        for name in [
-            "Microphone (HyperX QuadCast S)",
-            "Headphones (HyperX QuadCast S)",
-            "Microphone (Kingston HyperX QuadCast S)",
-            "microphone (quadcast s)",
-            // macOS names the device without the endpoint prefix.
-            "HyperX QuadCast S",
-        ] {
-            assert!(is_quadcast_device_name(name), "expected {name} to match");
-        }
-    }
+    #[cfg(target_os = "macos")]
+    use super::core_audio as platform;
+    #[cfg(windows)]
+    use super::wasapi as platform;
 
     /// Hardware check: the capture meter must open against the QuadCast S itself, repeatedly.
     ///
@@ -630,27 +647,21 @@ mod tests {
     fn quadcast_capture_stream_opens_repeatedly() {
         #[cfg(windows)]
         let _com = crate::com::ComApartment::init().expect("COM init");
-        let device = quadcast_input_device().unwrap_or_else(|error| {
+        let endpoint = platform::hyperx_endpoint_info(EndpointFlow::Capture).expect("endpoints");
+        let device = quadcast_input_device(endpoint).unwrap_or_else(|error| {
             // Worth naming what was there instead: inside an RDP session Windows replaces the
             // physical endpoints with "Remote Audio" and the mic is genuinely unreachable.
-            let seen = cpal::default_host()
-                .input_devices()
-                .map(|devices| {
-                    devices
-                        .map(|device| capture_device_name(&device))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+            let seen = platform::list_capture_devices()
+                .map(|devices| devices.into_iter().map(|device| device.name).collect())
+                .unwrap_or_else(|error| vec![error.to_string()]);
             panic!("{error} capture devices visible to this session: {seen:?}")
         });
-        let name = capture_device_name(&device);
-        println!("resolved capture device: {name:?}");
-        assert!(name.is_some_and(|name| is_quadcast_device_name(&name)));
 
         // Open, drop, reopen: a replug drives exactly this cycle, and the previous
         // default-device handle is what failed partway through it.
         for attempt in 1..=3 {
-            let monitor = start_audio_peak_monitor().unwrap_or_else(|error| {
+            let peak_bits = Arc::new(AtomicU32::new(0));
+            let monitor = open_peak_monitor(&device, peak_bits).unwrap_or_else(|error| {
                 panic!("attempt {attempt} failed to open the capture stream: {error}")
             });
             std::thread::sleep(std::time::Duration::from_millis(250));
@@ -660,48 +671,37 @@ mod tests {
     }
 
     #[test]
-    fn devices_whose_name_cannot_be_read_are_skipped() {
-        // An unplugged device fails its name query while it is still listed. Reading the
-        // name through cpal's `Display` turned that into a panic that closed the GUI.
-        let devices = [
-            None,
-            Some("MacBook Pro Microphone"),
-            None,
-            Some("HyperX QuadCast S"),
-        ];
+    fn capture_devices_whose_id_cannot_be_read_are_skipped() {
+        // An unplugged device fails its queries while it is still listed.
+        let devices = [None, Some("built-in"), None, Some("quadcast")];
 
-        let found = first_quadcast_device(devices, |device| device.map(str::to_string));
+        let found = device_with_id(devices, "quadcast", |device| device.map(str::to_string));
 
-        assert_eq!(found, Some(Some("HyperX QuadCast S")));
+        assert_eq!(found, Some(Some("quadcast")));
     }
 
     #[test]
-    fn no_device_is_found_when_no_name_can_be_read() {
+    fn no_capture_device_is_found_when_no_id_can_be_read() {
         let devices = [None::<&str>, None];
 
-        let found = first_quadcast_device(devices, |device| device.map(str::to_string));
+        let found = device_with_id(devices, "quadcast", |device| device.map(str::to_string));
 
         assert_eq!(found, None);
     }
 
     #[test]
-    fn foreign_microphones_are_not_matched() {
-        // Every one of these has been the Windows default at some point on the dev machine;
-        // the app must not treat any of them as the QuadCast S.
-        for name in [
-            "Microphone (Creative Pebble X Plus)",
-            "Microphone (Realtek(R) Audio)",
-            "Microphone (USB Webcam)",
-            "Line In (High Definition Audio Device)",
-            "Unknown microphone",
-            "MacBook Pro Microphone",
-            "Razer Kiyo",
-        ] {
-            assert!(
-                !is_quadcast_device_name(name),
-                "expected {name} not to match"
-            );
-        }
+    fn a_device_that_cannot_be_described_does_not_hide_the_others() {
+        let device = |name: &str| DeviceInfo {
+            id: name.to_string(),
+            name: name.to_string(),
+            state: "active".to_string(),
+            is_default: false,
+        };
+
+        let listed = describable([Ok(device("first")), Err("gone"), Ok(device("last"))]);
+
+        let names = listed.iter().map(|device| device.name.as_str());
+        assert_eq!(names.collect::<Vec<_>>(), ["first", "last"]);
     }
 
     #[test]

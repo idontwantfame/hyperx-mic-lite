@@ -123,6 +123,11 @@ impl TrayHandle {
         self.shown = Some(state.clone());
     }
 
+    /// Whether the item is there to bring a hidden window back.
+    pub(crate) fn is_reachable(&self) -> bool {
+        self.icon.is_some()
+    }
+
     /// Apply the next state even if it matches the one shown. A check item ticks itself when
     /// clicked, so after a choice that failed the menu is wrong until it is applied again.
     pub(crate) fn force_refresh(&mut self) {

@@ -39,11 +39,22 @@ fn should_start_input_monitor(
 impl MicLiteApp {
     pub(super) fn drain_device_events(&mut self) {
         while let Some(event) = self.device_watcher.try_recv() {
+            let had_lighting = self.lighting_device.is_some();
             self.apply_device_snapshot(event.snapshot().clone());
             match event {
                 DeviceEvent::Connected(_) => self.on_device_connected(),
                 DeviceEvent::Disconnected(_) => self.on_device_disconnected(),
-                DeviceEvent::Changed(_) => self.refresh_status(),
+                DeviceEvent::Changed(_) => {
+                    self.refresh_status();
+                    // The lighting interface can appear after the audio device, or come back
+                    // once another program lets go of it.
+                    if !had_lighting {
+                        self.resume_lighting_stream();
+                    }
+                }
+            }
+            if !had_lighting && self.lighting_device.is_some() {
+                self.send_mute_light();
             }
         }
     }
@@ -71,6 +82,7 @@ impl MicLiteApp {
         // hardware keeps its own volume and mute across a replug, and the UI should agree
         // with the hardware.
         self.refresh_status();
+        self.apply_startup_mute();
         self.restart_input_monitor();
         self.resume_lighting_stream();
         self.lighting_notice = Some(UiNotice {
@@ -81,12 +93,10 @@ impl MicLiteApp {
 
     fn on_device_disconnected(&mut self) {
         log_event("warn", "gui.device.disconnected", &[]);
-        // The HID handles behind the stream are dead; the worker would fail its next write
-        // anyway, so cancel it deliberately and keep `lighting_stream_wanted` set so it can
-        // come back on reconnect.
-        if let Some(cancel) = self.lighting_cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
+        // The HID handles behind the stream are dead, so end it rather than let it fail, and
+        // keep `lighting_stream_wanted` set so it can come back on reconnect.
+        self.lighting_worker.stop();
+        self.lighting_run = None;
         self.stop_input_monitor();
         // The physical mute button's state is unknowable while the mic is gone; leaving it
         // latched would show a "Muted" the user cannot clear.
@@ -155,7 +165,10 @@ impl MicLiteApp {
     }
 
     fn resume_lighting_stream(&mut self) {
-        if !self.lighting_stream_wanted || self.lighting_device.is_none() {
+        if !self.lighting_stream_wanted
+            || self.lighting_device.is_none()
+            || self.lighting_run.is_some()
+        {
             return;
         }
         log_event("info", "lighting.apply.resume", &[]);

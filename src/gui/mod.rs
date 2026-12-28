@@ -1,43 +1,37 @@
+#[cfg(test)]
+mod app_tests;
 mod audio_panel;
 mod device_events;
+mod file_actions;
 mod lighting_panel;
 mod lighting_preview;
 mod mic_stage;
 mod mqtt_panel;
+mod settings;
 mod shell;
 pub(crate) mod theme;
 
 use eframe::egui;
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU32},
-        mpsc::{self, Receiver, Sender},
-    },
+    sync::{Arc, atomic::AtomicU32, mpsc::Receiver},
     time::{Duration, Instant},
 };
 
+use self::{
+    file_actions::{DiagnosticsResult, OpenDialog},
+    settings::SettingsFile,
+};
 use crate::{
     audio::{AudioPeakMonitor, start_audio_peak_monitor_with},
-    config::{
-        AppConfig, AudioConfig, LightingConfig, MqttConfig, UiConfig, load_or_create_config,
-        save_config,
-    },
-    constants::CONFIG_SCHEMA_VERSION,
+    config::{ConfigError, ConfigStore, MqttConfig},
     devices::{DeviceSnapshot, DeviceWatcher},
-    lighting::{LightingState, color_to_hex, parse_rgb_hex, spawn_hid_event_listener},
+    instance::Instance,
+    lighting::{LightingState, LightingWorker, MuteLight, spawn_hid_event_listener},
     logging::log_event,
-    model::{Effect, HidEvent, LightTarget, LightingDevice, MicStatus, PolarPattern, Tab},
-    mqtt::{MqttBridge, MqttCommand, MqttStateSnapshot, start_mqtt_runtime},
+    model::{HidEvent, LightingDevice, MicStatus, PolarPattern, Tab},
+    mqtt::{MqttBridge, MqttCommand, MqttRuntime, start_mqtt_runtime},
     tray::TrayHandle,
 };
-
-enum LightingUiEvent {
-    Applied,
-    ApplyFailed(String),
-    Saved,
-    SaveFailed(String),
-}
 
 #[derive(Clone, Copy)]
 enum NoticeSeverity {
@@ -59,8 +53,18 @@ pub(crate) struct MicLiteApp {
     mic_volume: u8,
     mic_monitoring: u8,
     headphone_volume: u8,
+    /// Whether the two levels above were read from the microphone; otherwise they are the
+    /// saved ones.
+    monitoring_known: bool,
+    headphone_known: bool,
     mute_on_app_start: bool,
+    /// The mute at the start of the app is still to be done, as when it started without the
+    /// microphone.
+    startup_mute_pending: bool,
+    /// Muted with the button on the microphone. The system's own mute is in `status`.
     hid_muted: bool,
+    /// Readings in a row that carried speech although the microphone should be muted.
+    unexpected_sound: u8,
     input_peak: f32,
     input_monitor: Option<AudioPeakMonitor>,
     /// Shared with the capture stream and with any running VU Meter lighting stream. Held
@@ -78,24 +82,28 @@ pub(crate) struct MicLiteApp {
     hid_events: Receiver<HidEvent>,
     lighting: LightingState,
     lighting_device: Option<LightingDevice>,
-    lighting_cancel: Option<Arc<AtomicBool>>,
+    lighting_worker: LightingWorker,
+    /// The run of the effect that is shown now, `None` while the lights are off.
+    lighting_run: Option<u64>,
+    /// The mute state the lights were last told about.
+    mute_light: Option<MuteLight>,
     /// Whether the user wants a lighting stream running. Survives a disconnect so the
     /// effect resumes by itself once the mic is plugged back in.
     lighting_stream_wanted: bool,
-    lighting_events: Receiver<LightingUiEvent>,
-    lighting_event_sender: Sender<LightingUiEvent>,
     lighting_notice: Option<UiNotice>,
     /// Animates the drawn microphone with the selected lighting settings.
     lighting_preview: lighting_preview::LightingPreview,
     mqtt_bridge: Option<MqttBridge>,
     mqtt_commands: Option<Receiver<MqttCommand>>,
+    /// Why the MQTT settings the app started with cannot work.
+    mqtt_start_error: Option<String>,
     mqtt_config: MqttConfig,
-    mqtt_settings_open: bool,
+    /// What the open MQTT settings window shows. It becomes `mqtt_config` when it is saved.
+    mqtt_draft: Option<MqttConfig>,
     mqtt_settings_message: Option<UiNotice>,
     mqtt_password_visible: bool,
     last_mqtt_publish: Instant,
-    last_mqtt_input_level_muted: Option<bool>,
-    last_mqtt_state: Option<MqttStateSnapshot>,
+    last_mqtt_save: Option<Instant>,
     lighting_autostart_applied: bool,
     minimize_to_tray: bool,
     hidden_to_tray: bool,
@@ -119,30 +127,78 @@ pub(crate) struct MicLiteApp {
     login_item: Option<String>,
     /// Why the last change to the login item failed, shown under its checkbox.
     login_item_error: Option<String>,
+    settings_file: SettingsFile,
+    file_dialog: Option<OpenDialog>,
+    diagnostics_export: Option<Receiver<DiagnosticsResult>>,
+    /// Shown in a window until the user confirms it.
+    message: Option<UiNotice>,
+    /// Makes this the only running copy. `None` if that could not be established.
+    instance: Option<Instance>,
+}
+
+/// Everything the app talks to outside its own window. Tests put stand-ins here.
+struct Surroundings {
+    settings_file: SettingsFile,
+    settings_error: Option<ConfigError>,
+    devices: DeviceSnapshot,
+    device_watcher: DeviceWatcher,
+    hid_events: Receiver<HidEvent>,
+    lighting_worker: LightingWorker,
+    mqtt: Result<Option<MqttRuntime>, String>,
+    tray_handle: Option<TrayHandle>,
+    login_item: Option<String>,
+    instance: Option<Instance>,
+}
+
+impl Surroundings {
+    fn connect(instance: Option<Instance>) -> Self {
+        let (settings_file, settings_error) = SettingsFile::open(ConfigStore::current_user());
+        let config = settings_file.known();
+        // Probe once synchronously so the first frame reflects real hardware. The watcher
+        // takes over from there and reports what changes.
+        let devices = outside_event_loop(crate::devices::probe);
+        Self {
+            mqtt: start_mqtt_runtime(&config.mqtt),
+            tray_handle: (config.ui.minimize_to_tray || crate::tray::ALWAYS_SHOWN)
+                .then(TrayHandle::start),
+            settings_file,
+            settings_error,
+            device_watcher: DeviceWatcher::start(devices.clone()),
+            devices,
+            hid_events: spawn_hid_event_listener(),
+            lighting_worker: LightingWorker::start(),
+            login_item: read_login_item(),
+            instance,
+        }
+    }
 }
 
 impl MicLiteApp {
-    pub(crate) fn new(start_minimized: bool) -> Self {
-        let config = load_or_create_config().unwrap_or_else(|error| {
-            log_event(
-                "error",
-                "config.load.error",
-                &[("message", error.to_string())],
-            );
-            AppConfig::default()
-        });
-        let (lighting_event_sender, lighting_events) = mpsc::channel();
-        let colors = config
-            .lighting
-            .colors
-            .iter()
-            .filter_map(|color| parse_rgb_hex(color).ok())
-            .map(|rgb| egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
-            .collect::<Vec<_>>();
-        let mqtt_runtime = start_mqtt_runtime(&config.mqtt);
-        // Probe once synchronously so the first frame reflects real hardware; the watcher
-        // re-reports it immediately anyway, and takes over from there.
-        let devices = outside_event_loop(crate::devices::probe);
+    pub(crate) fn new(start_minimized: bool, instance: Option<Instance>) -> Self {
+        Self::with(Surroundings::connect(instance), start_minimized)
+    }
+
+    fn with(surroundings: Surroundings, start_minimized: bool) -> Self {
+        let Surroundings {
+            settings_file,
+            settings_error,
+            devices,
+            device_watcher,
+            hid_events,
+            lighting_worker,
+            mqtt,
+            tray_handle,
+            login_item,
+            instance,
+        } = surroundings;
+        let config = settings_file.known().clone();
+        let (mqtt_runtime, mqtt_start_error) = match mqtt {
+            Ok(runtime) => (runtime, None),
+            Err(error) => (None, Some(error)),
+        };
+        let (mqtt_bridge, mqtt_commands) = mqtt_runtime
+            .map(|runtime| (runtime.bridge, runtime.commands))
+            .unzip();
         let input_peak_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let mut app = Self {
             tab: Tab::from_config(&config.ui.selected_tab),
@@ -151,8 +207,12 @@ impl MicLiteApp {
             mic_volume: config.audio.mic_volume,
             mic_monitoring: config.audio.mic_monitoring,
             headphone_volume: config.audio.headphone_volume,
+            monitoring_known: false,
+            headphone_known: false,
             mute_on_app_start: config.audio.mute_on_app_start,
+            startup_mute_pending: config.audio.mute_on_app_start,
             hid_muted: false,
+            unexpected_sound: 0,
             input_peak: 0.0,
             input_monitor: match start_audio_peak_monitor_with(input_peak_bits.clone()) {
                 Ok(monitor) => {
@@ -170,54 +230,29 @@ impl MicLiteApp {
             last_peak_update: Instant::now(),
             last_status_update: Instant::now(),
             polar_pattern: PolarPattern::from_config(&config.ui.last_polar_pattern),
-            hid_events: spawn_hid_event_listener(),
-            lighting: LightingState {
-                effect: Effect::from_config(&config.lighting.effect),
-                target: LightTarget::from_config(&config.lighting.target),
-                split_layers: config.lighting.split_layers,
-                top_effect: Effect::from_config(&config.lighting.top_effect),
-                bottom_effect: Effect::from_config(&config.lighting.bottom_effect),
-                colors: if colors.is_empty() {
-                    AppConfig::default()
-                        .lighting
-                        .colors
-                        .iter()
-                        .filter_map(|color| parse_rgb_hex(color).ok())
-                        .map(|rgb| egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
-                        .collect()
-                } else {
-                    colors
-                },
-                selected_color: config.lighting.selected_color,
-                speed: config.lighting.speed,
-                brightness: config.lighting.brightness,
-                live_when_muted: config.lighting.live_when_muted,
-            },
+            hid_events,
+            lighting: LightingState::from_config(&config.lighting),
             lighting_device: devices.lighting.clone(),
-            lighting_cancel: None,
+            lighting_worker,
+            lighting_run: None,
+            mute_light: None,
             lighting_stream_wanted: false,
-            lighting_events,
-            lighting_event_sender,
             lighting_notice: None,
             lighting_preview: lighting_preview::LightingPreview::new(),
-            mqtt_bridge: mqtt_runtime.as_ref().map(|runtime| runtime.bridge.clone()),
-            mqtt_commands: mqtt_runtime.map(|runtime| runtime.commands),
+            mqtt_bridge,
+            mqtt_commands,
+            mqtt_start_error,
             mqtt_config: config.mqtt.clone(),
-            mqtt_settings_open: false,
+            mqtt_draft: None,
             mqtt_settings_message: None,
             mqtt_password_visible: false,
             last_mqtt_publish: Instant::now(),
-            last_mqtt_input_level_muted: None,
-            last_mqtt_state: None,
+            last_mqtt_save: None,
             lighting_autostart_applied: false,
             minimize_to_tray: config.ui.minimize_to_tray,
             hidden_to_tray: false,
             force_exit: false,
-            tray_handle: if config.ui.minimize_to_tray || crate::tray::ALWAYS_SHOWN {
-                Some(TrayHandle::start())
-            } else {
-                None
-            },
+            tray_handle,
             start_minimized,
             start_minimized_applied: false,
             window_x: config.ui.window_x,
@@ -225,85 +260,45 @@ impl MicLiteApp {
             last_window_position_save: Instant::now(),
             device_notices: Vec::new(),
             device_notices_key: 0,
-            device_watcher: DeviceWatcher::start(),
+            device_watcher,
             devices,
             device_generation: 0,
-            login_item: read_login_item(),
+            login_item,
             login_item_error: None,
+            settings_file,
+            file_dialog: None,
+            diagnostics_export: None,
+            message: None,
+            instance,
         };
+        if let Some(error) = settings_error {
+            log_event(
+                "error",
+                "config.load.error",
+                &[("message", error.to_string())],
+            );
+            app.show_error(format!(
+                "Your settings could not be read, so the app uses the defaults: {error}. \
+                 Your file is kept as config.invalid.<time>.json when settings are saved."
+            ));
+        }
         app.refresh_status();
-        if app.mute_on_app_start {
-            app.set_mute(true);
-        }
-        if app.lighting.selected_color >= app.lighting.colors.len() {
-            app.lighting.selected_color = 0;
-        }
+        app.apply_startup_mute();
         app
     }
 
-    fn save_config_snapshot(&self) {
-        let config = self.current_config_snapshot();
-        if let Err(error) = save_config(&config) {
-            log_event(
-                "error",
-                "config.save.error",
-                &[("message", error.to_string())],
-            );
-        }
+    /// Muted in the system, which the app can undo.
+    fn system_muted(&self) -> bool {
+        self.status.as_ref().is_some_and(|status| status.muted)
     }
 
-    fn current_config_snapshot(&self) -> AppConfig {
-        // Service/device settings are edited outside the GUI (e.g. the `service`
-        // CLI), so read the file once here to carry them over instead of caching
-        // stale values from startup.
-        let stored = load_or_create_config().unwrap_or_default();
-        AppConfig {
-            schema_version: CONFIG_SCHEMA_VERSION,
-            audio: AudioConfig {
-                mic_volume: self.mic_volume,
-                mic_monitoring: self.mic_monitoring,
-                headphone_volume: self.headphone_volume,
-                mute_on_app_start: self.mute_on_app_start,
-            },
-            lighting: LightingConfig {
-                effect: self.lighting.effect.as_config().to_string(),
-                target: self.lighting.target.as_config().to_string(),
-                split_layers: self.lighting.split_layers,
-                top_effect: self.lighting.top_effect.as_config().to_string(),
-                bottom_effect: self.lighting.bottom_effect.as_config().to_string(),
-                colors: self
-                    .lighting
-                    .colors
-                    .iter()
-                    .map(|color| color_to_hex(*color))
-                    .collect(),
-                selected_color: self.lighting.selected_color,
-                speed: self.lighting.speed,
-                brightness: self.lighting.brightness,
-                live_when_muted: self.lighting.live_when_muted,
-            },
-            ui: UiConfig {
-                selected_tab: self.tab.as_config().to_string(),
-                window_width: 1120.0,
-                window_height: 760.0,
-                window_x: self.window_x,
-                window_y: self.window_y,
-                minimize_to_tray: self.minimize_to_tray,
-                last_polar_pattern: self.polar_pattern.as_config().to_string(),
-            },
-            service: stored.service,
-            device: stored.device,
-            mqtt: self.mqtt_config.clone(),
-        }
-    }
-
-    fn save_config_result(&self) -> Result<(), String> {
-        let config = self.current_config_snapshot();
-        save_config(&config).map_err(|error| error.to_string())
+    /// Muted with the button on the microphone alone, which only that button can undo.
+    fn muted_on_device(&self) -> bool {
+        self.hid_muted && !self.system_muted()
     }
 
     fn is_muted(&self) -> bool {
-        self.status.as_ref().is_some_and(|status| status.muted) || self.hid_muted
+        self.system_muted() || self.hid_muted
     }
 }
 
@@ -350,7 +345,11 @@ impl eframe::App for MicLiteApp {
     /// and also while hidden, as long as a repaint is pending. The repaint requested at the
     /// end is what keeps the tray, the mic buttons, MQTT and hotplug serviced in the tray.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if crate::tray::show_requested() {
+        let asked_by_another_start = self
+            .instance
+            .as_ref()
+            .is_some_and(Instance::take_show_request);
+        if crate::tray::show_requested() || asked_by_another_start {
             self.restore_from_tray(ctx);
         }
         if crate::tray::exit_requested() {
@@ -365,19 +364,16 @@ impl eframe::App for MicLiteApp {
             && self.minimize_to_tray
             && !self.force_exit
         {
-            self.ensure_tray_started();
-            self.hidden_to_tray = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hide_to_tray(ctx);
             log_event("info", "gui.close_to_tray", &[]);
         }
         if self.minimize_to_tray
             && !self.hidden_to_tray
+            && self.tray_icon_reachable()
             && ctx.input(|input| input.viewport().minimized == Some(true))
         {
-            self.ensure_tray_started();
-            self.hidden_to_tray = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hide_to_tray(ctx);
             log_event("info", "gui.minimize_to_tray", &[]);
         }
         if !self.lighting_autostart_applied {
@@ -394,9 +390,7 @@ impl eframe::App for MicLiteApp {
         }
         if self.start_minimized && !self.start_minimized_applied {
             if self.minimize_to_tray {
-                self.ensure_tray_started();
-                self.hidden_to_tray = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.hide_to_tray(ctx);
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
@@ -404,6 +398,10 @@ impl eframe::App for MicLiteApp {
             log_event("info", "gui.start_minimized", &[]);
         }
         self.tick_background();
+        if self.hidden_to_tray && !self.tray_icon_reachable() {
+            log_event("warn", "tray.icon.missing.show_window", &[]);
+            self.restore_from_tray(ctx);
+        }
         let tray_state = self.tray_state();
         if let Some(tray) = self.tray_handle.as_mut() {
             tray.update(&tray_state);
@@ -420,6 +418,19 @@ impl eframe::App for MicLiteApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_settings();
+        // Takes the icon out of the notification area, where it would otherwise stay until
+        // the pointer moves over it.
+        self.tray_handle = None;
+    }
+}
+
+impl MicLiteApp {
+    fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         ui.painter()
             .rect_filled(ui.max_rect(), 0.0, theme::BACKGROUND);
@@ -431,5 +442,6 @@ impl eframe::App for MicLiteApp {
                 self.ui_dashboard(ui);
             });
         self.ui_mqtt_settings_window(&ctx);
+        self.ui_message_window(&ctx);
     }
 }

@@ -91,6 +91,12 @@ Config and logs:
 .\target\release\hyperx-mic-lite.exe logs tail 100
 ```
 
+`config dump` and `config export` leave the MQTT password out and say so; add `--include-secrets` to include it. Importing a file without a password keeps the saved one, as long as it is for the same broker and user. An export cannot replace the app's own settings file.
+
+The settings file can be changed while the app runs, by a text editor or by `config import`: the app takes over what changed. A file that cannot be read is kept as `config.invalid.<time>.json`, and `config import` and `config reset` keep the earlier settings as `config.backup.<time>.json`.
+
+`lighting-effect` ends with an error for an effect it does not know.
+
 Diagnostics:
 
 ```powershell
@@ -99,7 +105,7 @@ Diagnostics:
 .\target\release\hyperx-mic-lite.exe eventlog status
 ```
 
-`eventlog register` should be run from an elevated terminal once if you want friendly Event Viewer messages. `service install` also registers the provider.
+`eventlog register` should be run from an elevated terminal once if you want friendly Event Viewer messages. It uses the program copy in Program Files, and creates it if there is none. `service install` also registers the provider.
 
 ## GUI
 
@@ -110,6 +116,12 @@ The GUI is the normal way to use the app. It includes:
 - Physical polar-pattern display.
 - Device status warnings for missing lighting HID, wrong default microphone, unsupported input meter, and write failures.
 - Settings menu for tray behavior, mute-on-start, MQTT settings, config import/export, diagnostics export, and log tailing.
+
+Only one copy of the GUI runs at a time. Starting it again brings the window of the running copy to the front.
+
+The microphone has two mutes: the one of the operating system, which the app switches, and its own, which the button on its top switches. The app shows "Muted" while either is on. If only the button's mute is left, it says so, because only another tap ends that one.
+
+"Show mute state" turns the lights red while the microphone is muted; the effect returns afterwards. Without a running effect the lights turn green when you unmute.
 
 Lighting streams run while the app is open. Persistent device writes are explicit: normal Apply does not write the preset into microphone memory; `Save to Mic` does.
 
@@ -123,6 +135,10 @@ Supported broker URL schemes:
 - `mqtts://` or `ssl://` for TLS using system root certificates.
 - `ws://` for WebSocket.
 - `wss://` for secure WebSocket.
+
+Without a port in the URL, the app uses 1883 for MQTT, 8883 for TLS, 80 for WebSocket and 443 for secure WebSocket. `mqtt://`, `tcp://` and `ws://` send the password unencrypted, and the settings window warns about it. The password is stored as plain text in the settings file, which other standard accounts on the computer cannot read.
+
+The settings window shows whether the app is connected. If the broker cannot be reached, the app keeps trying.
 
 Example config:
 
@@ -172,7 +188,9 @@ Writable command keys:
 - `stop`
 - `save`
 
-When Home Assistant discovery is enabled, the app publishes MQTT discovery entities for switches, number sliders, sensors, selects, and buttons.
+Commands sent with the retain flag are ignored, because the broker would repeat them at every connection. `save` works at most once in 10 seconds, to protect the microphone's memory. `mic_monitoring` and `headphone_volume` are published only once they have been read from the microphone.
+
+When Home Assistant discovery is enabled, the app publishes MQTT discovery entities for switches, number sliders, sensors, selects, and buttons. They are unavailable while the app is not connected or the microphone is unplugged; only "Device State" stays available then, to say so.
 
 ## Startup
 
@@ -203,6 +221,7 @@ The service is intentionally narrow. It owns boot-time microphone restore, lifec
 
 ```powershell
 .\target\release\hyperx-mic-lite.exe service install
+.\target\release\hyperx-mic-lite.exe service restore on
 .\target\release\hyperx-mic-lite.exe service start
 .\target\release\hyperx-mic-lite.exe service status
 .\target\release\hyperx-mic-lite.exe service plan
@@ -212,18 +231,24 @@ The service is intentionally narrow. It owns boot-time microphone restore, lifec
 
 Install/uninstall normally require an elevated terminal. Windows services run in Session 0, so they do not show desktop UI.
 
+`service install` copies the program to `C:\Program Files\HyperXMicLite` and runs that copy, because the service has full rights on the machine and only administrators can replace files there. After updating the app, run `service install` again to update the copy; this also repairs a service installed by version 1.2.1 or older, which runs from wherever the program was at the time. `service status` shows as `protected_location` whether that is still the case.
+
+`service restore on` makes the service set the saved input volume and the "mute on start" choice at boot. It uses the settings of the user who installed the service. If an administrator installs it for someone else, name that user's file: `service install --config C:\Users\<name>\AppData\Roaming\HyperXMicLite\config.json`. That user then runs `service restore on`. For safety the service does not follow links in that path. The service waits up to two minutes after boot for the microphone to appear.
+
 ## Diagnostics And Logs
 
 The app writes structured JSONL logs under the user app data directory: `%APPDATA%\HyperXMicLite` on Windows, `~/Library/Application Support/HyperXMicLite` on macOS. Diagnostics export includes:
 
-- Manifest with app version and paths.
+- Manifest with app version and paths, where your home folder is shown as `~`.
 - Redacted config.
-- Recent app log.
+- The app log and the one before it.
 - Service health JSON (Windows).
 - Audio device/status JSON.
 - HID interface details for supported lighting interfaces (report sizes on Windows).
 
-MQTT passwords, tokens, secrets, local paths, and device IDs are redacted in diagnostics exports.
+MQTT user names, passwords, tokens, secrets, local paths, and device IDs are redacted in every file of a diagnostics export. Device names, the broker address and MQTT topics are not.
+
+When `app.log` reaches 5 MB it is renamed to `app.1.log`, which replaces the previous one, and a new log begins.
 
 ## macOS
 
@@ -262,7 +287,13 @@ The build script embeds `resources/hyperx_messages.mc` when `windmc` and `windre
 
 ## Release Process
 
-Use the `Release` GitHub Actions workflow. It accepts a semantic version, updates `Cargo.toml` and `Cargo.lock`, commits `Release vX.Y.Z`, tags `vX.Y.Z`, builds the Windows release binary and a universal macOS app bundle, creates zip packages, generates SHA-256 checksum files, uploads workflow artifacts, and publishes a GitHub Release.
+Use the `Release` GitHub Actions workflow. It releases the snapshot version that `master` has, and you choose which part of the version to raise for the next snapshot: `patch`, `minor` or `major`. The workflow tests that commit and builds the Windows program and a universal macOS app bundle from it, with zip packages and SHA-256 checksum files. Only when all of that worked does it commit `Release vX.Y.Z`, tag it, commit the next snapshot version, and publish the GitHub Release. If publishing is the only step that failed, choose "Re-run failed jobs".
+
+The programs are not signed with a paid certificate, so Windows and macOS warn about an unknown publisher. Instead, each zip gets an attestation that proves this repository's workflow built it. Check a download with the [GitHub CLI](https://cli.github.com):
+
+```sh
+gh attestation verify hyperx-mic-lite-vX.Y.Z-windows-x86_64-msvc.zip --repo idontwantfame/hyperx-mic-lite
+```
 
 Release artifacts:
 

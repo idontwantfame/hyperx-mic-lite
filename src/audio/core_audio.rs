@@ -20,8 +20,8 @@ use objc2_core_audio::{
     AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectHasProperty,
     AudioObjectID, AudioObjectIsPropertySettable, AudioObjectPropertyAddress,
     AudioObjectPropertyElement, AudioObjectPropertyScope, AudioObjectPropertySelector,
-    AudioObjectSetPropertyData, kAudioDevicePropertyDeviceUID, kAudioDevicePropertyMute,
-    kAudioDevicePropertyStreams, kAudioDevicePropertyVolumeDecibels,
+    AudioObjectSetPropertyData, kAudioDevicePropertyDeviceUID, kAudioDevicePropertyModelUID,
+    kAudioDevicePropertyMute, kAudioDevicePropertyStreams, kAudioDevicePropertyVolumeDecibels,
     kAudioDevicePropertyVolumeRangeDecibels, kAudioHardwarePropertyDefaultInputDevice,
     kAudioHardwarePropertyDevices, kAudioObjectPropertyElementMain, kAudioObjectPropertyName,
     kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput,
@@ -31,7 +31,9 @@ use objc2_core_audio::{
 use objc2_core_foundation::{CFRetained, CFString};
 
 use super::{
-    AudioClassControl, EndpointFlow, db_to_percent, is_quadcast_device_name, percent_to_db,
+    AudioClassControl, EndpointFlow, db_to_percent, describable,
+    identity::{Candidate, UsbId, choose_quadcast, usb_id_in_model_uid},
+    percent_to_db,
 };
 use crate::model::{DeviceInfo, MicStatus};
 
@@ -330,6 +332,21 @@ fn device_uid(device: AudioObjectID) -> AudioResult<String> {
     )
 }
 
+/// The USB id from the model UID, or `None` for a device that is not on USB.
+fn usb_id(device: AudioObjectID) -> Option<UsbId> {
+    read_string(
+        device,
+        address(
+            kAudioDevicePropertyModelUID,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain,
+        ),
+        "read device model",
+    )
+    .ok()
+    .and_then(|uid| usb_id_in_model_uid(&uid))
+}
+
 fn default_input_device() -> AudioResult<AudioObjectID> {
     read(
         SYSTEM_OBJECT,
@@ -344,13 +361,19 @@ fn default_input_device() -> AudioResult<AudioObjectID> {
 
 /// Locate the QuadCast S half that carries `flow`.
 ///
-/// Matched on name and stream direction together: both halves share the name, and only the
-/// direction tells the microphone apart from the headphone output.
+/// Matched on identity and stream direction together: both halves share the name and the USB
+/// id, and only the direction tells the microphone apart from the headphone output.
 fn find_quadcast(flow: EndpointFlow) -> AudioResult<Option<AudioObjectID>> {
     let scope = stream_scope(flow);
-    Ok(all_devices()?.into_iter().find(|&device| {
-        has_streams(device, scope) && is_quadcast_device_name(&device_name(device))
-    }))
+    let candidates = all_devices()?
+        .into_iter()
+        .filter(|&device| has_streams(device, scope))
+        .map(|device| Candidate {
+            device,
+            name: Some(device_name(device)),
+            usb_id: usb_id(device),
+        });
+    Ok(choose_quadcast(candidates))
 }
 
 fn quadcast_device(flow: EndpointFlow) -> AudioResult<AudioObjectID> {
@@ -491,6 +514,11 @@ pub(super) fn write_control_volume(control: AudioClassControl, percent: u8) -> A
     write_volume(control_device(control)?, control, percent)
 }
 
+/// Read the monitoring or headphone level.
+pub(super) fn read_control_volume(control: AudioClassControl) -> AudioResult<u8> {
+    read_volume_percent(control_device(control)?, control)
+}
+
 /// Mute the monitoring or headphone path. The mic mute goes through [`write_mic_mute`].
 pub(super) fn write_control_mute(control: AudioClassControl, muted: bool) -> AudioResult<()> {
     write_mute(control_device(control)?, control, muted)
@@ -517,7 +545,7 @@ pub(crate) fn mic_status() -> AudioResult<MicStatus> {
 
 pub(crate) fn list_capture_devices() -> AudioResult<Vec<DeviceInfo>> {
     let default = default_input_device().ok();
-    all_devices()?
+    let devices = all_devices()?
         .into_iter()
         .filter(|&device| has_streams(device, kAudioObjectPropertyScopeInput))
         .map(|device| {
@@ -525,8 +553,8 @@ pub(crate) fn list_capture_devices() -> AudioResult<Vec<DeviceInfo>> {
                 is_default: Some(device) == default,
                 ..info
             })
-        })
-        .collect()
+        });
+    Ok(describable(devices))
 }
 
 /// Print every mute and volume control the device exposes, the CoreAudio counterpart of

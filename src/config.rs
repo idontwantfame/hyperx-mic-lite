@@ -1,16 +1,17 @@
+mod store;
+
 use std::{
-    error, fmt, fs, io,
+    error, fmt,
+    fs::File,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    constants::CONFIG_SCHEMA_VERSION,
-    logging::log_event,
-    paths::{config_dir, config_path},
-    time::unix_timestamp_seconds,
-};
+pub(crate) use store::ConfigStore;
+
+use crate::constants::CONFIG_SCHEMA_VERSION;
 
 #[derive(Debug)]
 pub(crate) enum ConfigError {
@@ -20,6 +21,9 @@ pub(crate) enum ConfigError {
     Validation(String),
     Serialize(String),
 }
+
+/// Far more than any settings file has. The Windows service reads a file its user controls.
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -95,7 +99,7 @@ fn default_mqtt_keep_alive_secs() -> u64 {
     30
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AppConfig {
     pub(crate) schema_version: u32,
     pub(crate) audio: AudioConfig,
@@ -107,7 +111,7 @@ pub(crate) struct AppConfig {
     pub(crate) mqtt: MqttConfig,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AudioConfig {
     pub(crate) mic_volume: u8,
     pub(crate) mic_monitoring: u8,
@@ -115,7 +119,7 @@ pub(crate) struct AudioConfig {
     pub(crate) mute_on_app_start: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct LightingConfig {
     pub(crate) effect: String,
     #[serde(default = "default_lighting_target")]
@@ -133,7 +137,7 @@ pub(crate) struct LightingConfig {
     pub(crate) live_when_muted: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct UiConfig {
     pub(crate) selected_tab: String,
     pub(crate) window_width: f32,
@@ -148,7 +152,7 @@ pub(crate) struct UiConfig {
     pub(crate) last_polar_pattern: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ServiceConfig {
     pub(crate) enabled: bool,
     pub(crate) restore_on_startup: bool,
@@ -158,14 +162,14 @@ pub(crate) struct ServiceConfig {
     pub(crate) owns_tray_handoff: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct DeviceConfig {
     pub(crate) preferred_capture_endpoint_id: Option<String>,
     pub(crate) lighting_vendor_id: u16,
     pub(crate) lighting_product_id: u16,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct MqttConfig {
     #[serde(default)]
     pub(crate) enabled: bool,
@@ -329,6 +333,26 @@ impl AppConfig {
         Ok(())
     }
 
+    /// A copy to share: without the broker password and any login inside the broker address.
+    pub(crate) fn without_secrets(mut self) -> Self {
+        self.mqtt.password = None;
+        self.mqtt.url = url_without_login(&self.mqtt.url);
+        self
+    }
+
+    /// Fill in a missing broker login from `stored` when both use the same broker and user.
+    fn with_login_of(mut self, stored: &Self) -> Self {
+        let address = url_without_login(&self.mqtt.url);
+        let same_broker = self.mqtt.url == stored.mqtt.url
+            || (self.mqtt.url == address && address == url_without_login(&stored.mqtt.url));
+        if same_broker && self.mqtt.password.is_none() && self.mqtt.username == stored.mqtt.username
+        {
+            self.mqtt.password = stored.mqtt.password.clone();
+            self.mqtt.url = stored.mqtt.url.clone();
+        }
+        self
+    }
+
     fn migrated(mut self) -> Self {
         if self.schema_version < CONFIG_SCHEMA_VERSION {
             self.schema_version = CONFIG_SCHEMA_VERSION;
@@ -386,41 +410,67 @@ fn validate_topic_prefix(name: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn load_or_create_config() -> Result<AppConfig, ConfigError> {
-    let path = config_path();
-    if !path.exists() {
-        let config = AppConfig::default();
-        save_config(&config)?;
-        return Ok(config);
+/// Drop `user:password@` from a broker address, also from one that lacks its scheme.
+fn url_without_login(url: &str) -> String {
+    let start = url.find("://").map_or(0, |scheme_end| scheme_end + 3);
+    match url[start..].rfind('@') {
+        Some(at) => format!("{}{}", &url[..start], &url[start + at + 1..]),
+        None => url.to_string(),
     }
-    load_config_from_path(&path)
+}
+
+/// This user's settings, created with the defaults on the first run.
+pub(crate) fn load_or_create_config() -> Result<AppConfig, ConfigError> {
+    ConfigStore::current_user().load_or_create()
 }
 
 pub(crate) fn load_config_from_path(path: &Path) -> Result<AppConfig, ConfigError> {
-    let text = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+    let file = File::open(path).map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    let value = serde_json::from_str::<serde_json::Value>(&text).map_err(|error| {
-        ConfigError::InvalidJson {
+    read_config(path, file)
+}
+
+/// Read settings from `file`, which `path` names in errors.
+pub(crate) fn read_config(path: &Path, file: impl Read) -> Result<AppConfig, ConfigError> {
+    let invalid_json = |message: String| ConfigError::InvalidJson {
+        path: path.to_path_buf(),
+        message,
+    };
+    // Bytes, so that text in another encoding counts as invalid rather than as unreadable.
+    let mut text = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut text)
+        .map_err(|source| ConfigError::Io {
             path: path.to_path_buf(),
-            message: error.to_string(),
-        }
-    })?;
+            source,
+        })?;
+    if text.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(invalid_json("the file is too large".to_string()));
+    }
+    let value = serde_json::from_slice::<serde_json::Value>(&text)
+        .map_err(|error| invalid_json(error.to_string()))?;
     let migrated = migrate_config_value(value);
     let config = serde_json::from_value::<AppConfig>(migrated)
         .map_err(|error| ConfigError::InvalidConfig {
             path: path.to_path_buf(),
-            message: error.to_string(),
+            message: without_quoted_value(&error.to_string()),
         })?
         .migrated();
     config.validate()?;
-    log_event(
-        "info",
-        "config.load",
-        &[("path", path.display().to_string())],
-    );
     Ok(config)
+}
+
+/// A message such as "invalid type: integer `1234`, expected a string" without the value. It
+/// ends up in logs, and the value may be a password written without quotes.
+fn without_quoted_value(message: &str) -> String {
+    match (message.find(['`', '"']), message.rfind(", expected ")) {
+        (Some(value), Some(expected)) if value < expected => {
+            format!("{}{}", message[..value].trim_end(), &message[expected..])
+        }
+        _ => message.to_string(),
+    }
 }
 
 fn migrate_config_value(mut value: serde_json::Value) -> serde_json::Value {
@@ -444,103 +494,10 @@ fn merge_missing_json(value: &mut serde_json::Value, defaults: &serde_json::Valu
     }
 }
 
-pub(crate) fn save_config(config: &AppConfig) -> Result<(), ConfigError> {
-    config.validate()?;
-    let path = config_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    let text = serde_json::to_string_pretty(config)
-        .map_err(|error| ConfigError::Serialize(error.to_string()))?;
-    // Write to a temp file and rename so a crash mid-write cannot truncate config.json.
-    let temp_path = path.with_extension("json.tmp");
-    fs::write(&temp_path, format!("{text}\n")).map_err(|source| ConfigError::Io {
-        path: temp_path.clone(),
-        source,
-    })?;
-    fs::rename(&temp_path, &path).map_err(|source| ConfigError::Io {
-        path: path.clone(),
-        source,
-    })?;
-    log_event(
-        "info",
-        "config.save",
-        &[("path", path.display().to_string())],
-    );
-    Ok(())
-}
-
-pub(crate) fn export_config(destination: &Path) -> Result<(), ConfigError> {
-    let config = load_or_create_config()?;
-    let text = serde_json::to_string_pretty(&config)
-        .map_err(|error| ConfigError::Serialize(error.to_string()))?;
-    fs::write(destination, format!("{text}\n")).map_err(|source| ConfigError::Io {
-        path: destination.to_path_buf(),
-        source,
-    })?;
-    log_event(
-        "info",
-        "config.export",
-        &[("path", destination.display().to_string())],
-    );
-    println!("Exported config to {}", destination.display());
-    Ok(())
-}
-
-pub(crate) fn import_config(source: &Path) -> Result<(), ConfigError> {
-    let config = load_config_from_path(source)?;
-    backup_config_if_present()?;
-    save_config(&config)?;
-    log_event(
-        "info",
-        "config.import",
-        &[("source", source.display().to_string())],
-    );
-    println!("Imported config from {}", source.display());
-    Ok(())
-}
-
-pub(crate) fn validate_config_file(path: &Path) -> Result<(), ConfigError> {
-    let config = load_config_from_path(path)?;
-    config.validate()?;
-    println!("Config is valid: {}", path.display());
-    Ok(())
-}
-
-pub(crate) fn reset_config() -> Result<(), ConfigError> {
-    backup_config_if_present()?;
-    save_config(&AppConfig::default())?;
-    log_event("info", "config.reset", &[]);
-    println!("Reset config to defaults at {}", config_path().display());
-    Ok(())
-}
-
-fn backup_config_if_present() -> Result<(), ConfigError> {
-    let path = config_path();
-    if !path.exists() {
-        return Ok(());
-    }
-    let backup = config_dir().join(format!("config.backup.{}.json", unix_timestamp_seconds()));
-    fs::copy(&path, &backup)
-        .map(|_| ())
-        .map_err(|source| ConfigError::Io {
-            path: backup.clone(),
-            source,
-        })?;
-    log_event(
-        "info",
-        "config.backup",
-        &[("path", backup.display().to_string())],
-    );
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn temp_config_file(name: &str, contents: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -651,6 +608,58 @@ mod tests {
         let error = config.validate().expect_err("NaN position must fail");
 
         assert!(error.to_string().contains("ui.window_x"));
+    }
+
+    #[test]
+    fn a_login_inside_the_broker_address_counts_as_a_secret() {
+        let mut config = AppConfig::default();
+        config.mqtt.url = "mqtt://mic:hunter2@home:1883".to_string();
+
+        assert_eq!(config.without_secrets().mqtt.url, "mqtt://home:1883");
+    }
+
+    #[test]
+    fn a_login_counts_as_a_secret_even_when_the_scheme_is_missing() {
+        let mut config = AppConfig::default();
+        config.mqtt.url = "mic:hunter2@home:1883".to_string();
+
+        assert_eq!(config.without_secrets().mqtt.url, "home:1883");
+    }
+
+    #[test]
+    fn errors_do_not_quote_a_password_of_the_wrong_type() {
+        for (password, kind) in [("12345678", "integer"), ("true", "boolean")] {
+            let text = format!(r#"{{ "mqtt": {{ "password": {password} }} }}"#);
+
+            let error = read_config(Path::new("config.json"), text.as_bytes())
+                .err()
+                .expect("a password must be text")
+                .to_string();
+
+            assert!(!error.contains(password), "{error}");
+            assert!(
+                error.contains(kind) && error.contains("expected a string"),
+                "{error}"
+            );
+        }
+        let text = r#"{ "mqtt": { "qos": "a, expected hunter2" } }"#;
+        let error = read_config(Path::new("config.json"), text.as_bytes())
+            .err()
+            .expect("a number is needed")
+            .to_string();
+        assert!(!error.contains("hunter2"), "{error}");
+    }
+
+    #[test]
+    fn a_file_that_is_far_too_large_is_refused() {
+        let text = " ".repeat(MAX_CONFIG_BYTES as usize + 1);
+
+        let result = read_config(Path::new("config.json"), text.as_bytes());
+
+        assert!(
+            matches!(result, Err(ConfigError::InvalidJson { message, .. })
+            if message.contains("too large"))
+        );
     }
 
     #[test]

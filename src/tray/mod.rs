@@ -8,6 +8,8 @@
 mod glyph;
 #[cfg(target_os = "macos")]
 mod menu_bar;
+#[cfg(any(windows, test))]
+mod presence;
 #[cfg(windows)]
 mod win32;
 
@@ -39,6 +41,8 @@ static COMMANDS: Mutex<VecDeque<TrayCommand>> = Mutex::new(VecDeque::new());
 pub(crate) struct TrayState {
     pub(crate) connected: bool,
     pub(crate) muted: bool,
+    /// Muted with the button on the microphone alone, which only that button can undo.
+    pub(crate) muted_on_device: bool,
     pub(crate) lighting_on: bool,
     /// The whole-mic effect, or `None` in split mode, where each half runs its own.
     pub(crate) effect: Option<Effect>,
@@ -57,6 +61,8 @@ impl TrayState {
     fn status_text(&self) -> &'static str {
         if !self.connected {
             "QuadCast S: Disconnected"
+        } else if self.muted_on_device {
+            "QuadCast S: Muted on the microphone"
         } else if self.muted {
             "QuadCast S: Muted"
         } else {
@@ -64,8 +70,9 @@ impl TrayState {
         }
     }
 
+    /// The entry acts on the system's mute, so it offers the opposite of that one.
     fn mute_label(&self) -> &'static str {
-        if self.muted {
+        if self.muted && !self.muted_on_device {
             "Unmute microphone"
         } else {
             "Mute microphone"
@@ -155,6 +162,7 @@ mod tests {
         TrayState {
             connected,
             muted,
+            muted_on_device: false,
             lighting_on: false,
             effect: Some(Effect::Wave),
             start_at_login: false,
@@ -179,6 +187,18 @@ mod tests {
     fn mute_entry_offers_the_opposite_of_the_current_state() {
         assert_eq!(state(true, false).mute_label(), "Mute microphone");
         assert_eq!(state(true, true).mute_label(), "Unmute microphone");
+    }
+
+    #[test]
+    fn a_mute_on_the_device_is_named_and_not_offered_to_be_undone() {
+        let tapped = TrayState {
+            muted_on_device: true,
+            ..state(true, true)
+        };
+
+        assert_eq!(tapped.status_text(), "QuadCast S: Muted on the microphone");
+        assert_eq!(tapped.mute_label(), "Mute microphone");
+        assert!(tapped.slashed());
     }
 
     #[test]

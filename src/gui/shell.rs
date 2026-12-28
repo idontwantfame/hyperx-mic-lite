@@ -6,9 +6,6 @@ use std::{
 };
 
 use crate::{
-    audio::set_mic_mute,
-    config::{export_config, import_config},
-    diagnostics::export_diagnostics_bundle,
     gui_widgets::{card_frame, pill, section_label},
     logging::log_event,
     model::HidEvent,
@@ -17,7 +14,7 @@ use crate::{
     tray::{TrayCommand, TrayHandle, TrayState},
 };
 
-use super::{LightingUiEvent, MicLiteApp, NoticeSeverity, UiNotice, outside_event_loop, theme};
+use super::{MicLiteApp, file_actions::FileAction, theme};
 
 #[cfg(windows)]
 const MINIMIZE_TO_TRAY_LABEL: &str = "Minimize to tray";
@@ -69,12 +66,32 @@ impl MicLiteApp {
         }
     }
 
+    /// Whether the icon is there to bring a hidden window back.
+    pub(super) fn tray_icon_reachable(&self) -> bool {
+        self.tray_handle
+            .as_ref()
+            .is_none_or(TrayHandle::is_reachable)
+    }
+
+    /// Hide the window behind the tray icon, or minimise it while there is no icon to bring
+    /// it back with.
+    pub(super) fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.ensure_tray_started();
+        if !self.tray_icon_reachable() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            return;
+        }
+        self.hidden_to_tray = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
     /// What the tray icon and its menu should show right now.
     pub(super) fn tray_state(&self) -> TrayState {
         TrayState {
             connected: self.devices.connected(),
             muted: self.is_muted(),
-            lighting_on: self.lighting_cancel.is_some(),
+            muted_on_device: self.muted_on_device(),
+            lighting_on: self.lighting_run.is_some(),
             effect: (!self.lighting.split_layers).then_some(self.lighting.effect),
             start_at_login: self.login_item.is_some(),
         }
@@ -87,12 +104,9 @@ impl MicLiteApp {
             &[("command", format!("{command:?}"))],
         );
         match command {
-            TrayCommand::ToggleMute => {
-                let muted = self.is_muted();
-                self.set_mute(!muted);
-            }
+            TrayCommand::ToggleMute => self.toggle_mute(),
             TrayCommand::ToggleLighting => {
-                if self.lighting_cancel.is_some() {
+                if self.lighting_run.is_some() {
                     self.stop_lighting_stream();
                 } else {
                     self.apply_lighting_to_microphone();
@@ -173,43 +187,14 @@ impl MicLiteApp {
             match event {
                 HidEvent::Mute(is_live) => {
                     self.hid_muted = !is_live;
-                    match set_mic_mute(!is_live) {
-                        Ok(()) => self.refresh_status(),
-                        Err(error) => self.status_error = Some(error.to_string()),
-                    }
+                    self.set_mute(!is_live);
                     log_event("info", "gui.hid.mute", &[("live", is_live.to_string())]);
-                    if self.lighting.live_when_muted {
-                        self.apply_live_mute_lighting(is_live);
-                    }
                 }
                 HidEvent::Pattern(pattern) => {
                     self.polar_pattern = pattern;
                     self.save_config_snapshot();
                 }
             }
-        }
-    }
-
-    pub(super) fn drain_lighting_events(&mut self) {
-        while let Ok(event) = self.lighting_events.try_recv() {
-            self.lighting_notice = Some(match event {
-                LightingUiEvent::Applied => UiNotice {
-                    severity: NoticeSeverity::Good,
-                    message: "Lighting stream is running.".to_string(),
-                },
-                LightingUiEvent::ApplyFailed(error) => UiNotice {
-                    severity: NoticeSeverity::Error,
-                    message: format!("Lighting write failed: {error}"),
-                },
-                LightingUiEvent::Saved => UiNotice {
-                    severity: NoticeSeverity::Good,
-                    message: "Lighting saved to microphone memory.".to_string(),
-                },
-                LightingUiEvent::SaveFailed(error) => UiNotice {
-                    severity: NoticeSeverity::Error,
-                    message: format!("Persistent save failed: {error}"),
-                },
-            });
         }
     }
 
@@ -275,21 +260,22 @@ impl MicLiteApp {
             "MQTT settings…"
         };
         if ui.button(mqtt_label).clicked() {
-            self.mqtt_settings_open = true;
+            self.mqtt_draft = Some(self.mqtt_config.clone());
+            self.mqtt_settings_message = None;
             ui.close();
         }
         ui.separator();
         section_label(ui, "CONFIG");
         if ui.button("Export config…").clicked() {
-            self.export_config_action();
+            self.open_file_dialog(FileAction::ExportConfig);
             ui.close();
         }
         if ui.button("Import config…").clicked() {
-            self.import_config_action();
+            self.open_file_dialog(FileAction::ImportConfig);
             ui.close();
         }
         if ui.button("Export diagnostics…").clicked() {
-            self.export_diagnostics_action();
+            self.open_file_dialog(FileAction::ExportDiagnostics);
             ui.close();
         }
         if ui.button(OPEN_LOGS_LABEL).clicked() {
@@ -322,49 +308,6 @@ impl MicLiteApp {
         }
     }
 
-    fn export_config_action(&mut self) {
-        if let Some(dest) = rfd::FileDialog::new()
-            .set_title("Export configuration")
-            .set_file_name("hyperx-config.json")
-            .add_filter("JSON", &["json"])
-            .save_file()
-            && let Err(error) = export_config(&dest)
-        {
-            log_event(
-                "error",
-                "config.export.error",
-                &[("message", error.to_string())],
-            );
-        }
-    }
-
-    fn import_config_action(&mut self) {
-        if let Some(source) = rfd::FileDialog::new()
-            .set_title("Import configuration")
-            .add_filter("JSON", &["json"])
-            .pick_file()
-            && let Err(error) = import_config(&source)
-        {
-            log_event(
-                "error",
-                "config.import.error",
-                &[("message", error.to_string())],
-            );
-        }
-    }
-
-    fn export_diagnostics_action(&mut self) {
-        if let Some(folder) = rfd::FileDialog::new()
-            .set_title("Choose a folder for the diagnostics bundle")
-            .pick_folder()
-        {
-            let dest = folder.join("hyperx-diagnostics");
-            if let Err(error) = outside_event_loop(|| export_diagnostics_bundle(&dest)) {
-                log_event("error", "diagnostics.export.error", &[("message", error)]);
-            }
-        }
-    }
-
     fn open_log_terminal(&mut self) {
         if let Err(error) = log_viewer_command(&log_file_path()).spawn() {
             log_event(
@@ -386,7 +329,10 @@ impl MicLiteApp {
         self.refresh_status_periodic();
         self.ensure_input_monitor();
         self.refresh_input_peak();
+        self.sync_mute_light();
         self.publish_mqtt_state_periodic();
+        self.poll_file_actions();
+        self.sync_settings_file();
     }
 
     pub(super) fn ui_dashboard(&mut self, ui: &mut egui::Ui) {

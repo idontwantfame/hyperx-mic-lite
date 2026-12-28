@@ -1,10 +1,9 @@
-use std::{
-    fs::OpenOptions,
-    io::{Read, Seek, SeekFrom},
-    process,
-};
+use std::process;
 
-use crate::paths::log_file_path;
+use crate::{log_file::read_tail, paths::log_file_path};
+
+/// How much of the log `logs tail` looks at.
+const TAIL_BYTES: u64 = 64 * 1024;
 
 pub(crate) fn run_logs_command(args: &[String]) {
     if args.is_empty() {
@@ -51,20 +50,8 @@ fn logs_usage() {
 
 fn tail_log(lines: usize) -> Result<(), String> {
     let path = log_file_path();
-    let mut file = OpenOptions::new()
-        .read(true)
-        .open(&path)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    let len = file
-        .metadata()
-        .map_err(|error| format!("{}: {error}", path.display()))?
-        .len();
-    let start = len.saturating_sub(64 * 1024);
-    file.seek(SeekFrom::Start(start))
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    let mut text = String::new();
-    file.read_to_string(&mut text)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let text =
+        read_tail(&path, TAIL_BYTES).map_err(|error| format!("{}: {error}", path.display()))?;
     let mut output = text.lines().rev().take(lines).collect::<Vec<_>>();
     output.reverse();
     for line in output {

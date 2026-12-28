@@ -16,10 +16,14 @@ use windows::{
             Variant::VT_LPWSTR,
         },
     },
-    core::{Error, HRESULT, Interface, Result as WinResult, Type},
+    core::{Error, HRESULT, Interface, PWSTR, Result as WinResult, Type},
 };
 
-use super::{AudioClassControl, EndpointFlow, is_quadcast_device_name, percent_to_db};
+use super::{
+    AudioClassControl, EndpointFlow, db_to_percent, describable,
+    identity::{Candidate, UsbId, choose_quadcast, usb_id_in_device_path},
+    percent_to_db,
+};
 use crate::{
     logging::log_event,
     model::{DeviceInfo, MicStatus},
@@ -109,12 +113,22 @@ pub(super) fn write_control_volume(control: AudioClassControl, percent: u8) -> W
     set_topology_control_volume(control, percent)
 }
 
+/// Read the monitoring or headphone level, from the control that [`write_control_volume`]
+/// sets.
+pub(super) fn read_control_volume(control: AudioClassControl) -> WinResult<u8> {
+    let volume = topology_volume(control)?;
+    // SAFETY: volume is a live IAudioVolumeLevel; the getter only writes its f32 out-param,
+    // and every level control has a first channel.
+    let db = unsafe { volume.GetLevel(0)? };
+    Ok(db_to_percent(control.db_range(), db))
+}
+
 /// Mute the monitoring or headphone path. The mic mute goes through [`write_mic_mute`].
 pub(super) fn write_control_mute(control: AudioClassControl, muted: bool) -> WinResult<()> {
     set_topology_control_mute(control, muted)
 }
 
-fn set_topology_control_volume(control: AudioClassControl, percent: u8) -> WinResult<()> {
+fn topology_volume(control: AudioClassControl) -> WinResult<IAudioVolumeLevel> {
     let device = hyperx_audio_device(control.endpoint_flow())?;
     // SAFETY: device is a valid IMMDevice; Activate with no activation params is valid for
     // IDeviceTopology and returns an owned interface on success.
@@ -128,9 +142,13 @@ fn set_topology_control_volume(control: AudioClassControl, percent: u8) -> WinRe
                 "Topology volume part not found",
             )
         })?;
-    let volume = activate_part_interface::<IAudioVolumeLevel>(&part)?;
+    activate_part_interface::<IAudioVolumeLevel>(&part)
+}
+
+fn set_topology_control_volume(control: AudioClassControl, percent: u8) -> WinResult<()> {
+    let volume = topology_volume(control)?;
     let mut target = percent_to_db(control.db_range(), percent);
-    // SAFETY: volume is the IAudioVolumeLevel activated above for this part; GetLevelRange
+    // SAFETY: volume is a live IAudioVolumeLevel activated for this control; GetLevelRange
     // writes only to the three local f32 out-params, and SetLevel is called with channel
     // indices below the count reported by GetChannelCount on the same interface.
     unsafe {
@@ -227,16 +245,32 @@ fn find_hyperx_endpoint(
         unsafe { enumerator.EnumAudioEndpoints(data_flow(flow), DEVICE_STATE_ACTIVE)? };
     // SAFETY: collection is the live IMMDeviceCollection obtained above.
     let count = unsafe { collection.GetCount()? };
-    for index in 0..count {
+    let candidates = (0..count).filter_map(|index| {
         // SAFETY: index < count reported by GetCount on this same collection.
-        let device = unsafe { collection.Item(index)? };
-        let name = device_name(&device).unwrap_or_default();
-        if is_quadcast_device_name(&name) {
-            let info = describe_device(&device)?;
-            return Ok(Some((device, info)));
-        }
-    }
-    Ok(None)
+        let device = unsafe { collection.Item(index) }.ok()?;
+        Some(Candidate {
+            name: device_name(&device).ok(),
+            usb_id: usb_id(&device),
+            device,
+        })
+    });
+    choose_quadcast(candidates)
+        .map(|device| describe_device(&device).map(|info| (device, info)))
+        .transpose()
+}
+
+/// The USB id of the hardware behind an endpoint, or `None` for one that is not on USB. The
+/// endpoint itself has no USB identity; the adapter its connector leads to does.
+fn usb_id(device: &IMMDevice) -> Option<UsbId> {
+    // SAFETY: device is a valid IMMDevice; Activate with no activation params is valid for
+    // IDeviceTopology and returns an owned interface on success.
+    let topology: IDeviceTopology = unsafe { device.Activate(CLSCTX_ALL, None) }.ok()?;
+    // SAFETY: topology is live; an endpoint's topology has exactly one connector, and an
+    // index that does not exist gives an error.
+    let connector = unsafe { topology.GetConnector(0) }.ok()?;
+    // SAFETY: connector is live; the returned string is owned by this function.
+    let path = unsafe { connector.GetDeviceIdConnectedTo() }.ok()?;
+    usb_id_in_device_path(&take_string(path))
 }
 
 /// Describe the active QuadCast S endpoint for `flow`, or `None` when it is not connected.
@@ -439,17 +473,14 @@ pub(crate) fn list_capture_devices() -> WinResult<Vec<DeviceInfo>> {
 
     // SAFETY: collection is the live IMMDeviceCollection obtained above.
     let count = unsafe { collection.GetCount()? };
-    let mut devices = Vec::with_capacity(count as usize);
-
-    for index in 0..count {
+    Ok(describable((0..count).map(|index| {
         // SAFETY: index < count reported by GetCount on this same collection.
         let device = unsafe { collection.Item(index)? };
-        let mut info = describe_device(&device)?;
-        info.is_default = info.id == default_id;
-        devices.push(info);
-    }
-
-    Ok(devices)
+        describe_device(&device).map(|info| DeviceInfo {
+            is_default: info.id == default_id,
+            ..info
+        })
+    })))
 }
 
 fn default_capture_device_with(enumerator: &IMMDeviceEnumerator) -> WinResult<IMMDevice> {
@@ -480,11 +511,16 @@ fn device_id_string(device: &IMMDevice) -> WinResult<String> {
     // SAFETY: device is a valid IMMDevice; GetId returns an owned, null-terminated PWSTR
     // allocated with CoTaskMemAlloc, owned by the caller.
     let id = unsafe { device.GetId()? };
-    // SAFETY: id is the null-terminated PWSTR returned above, read before it is freed.
-    let text = unsafe { id.to_string().unwrap_or_default() };
-    // SAFETY: id was allocated by GetId with CoTaskMemAlloc and is not used after this free.
-    unsafe { CoTaskMemFree(Some(id.as_ptr() as *const _)) };
-    Ok(text)
+    Ok(take_string(id))
+}
+
+/// Copy a string that a COM call allocated for its caller, and free it.
+fn take_string(raw: PWSTR) -> String {
+    // SAFETY: callers pass a null-terminated string they own; it is read before it is freed.
+    let text = unsafe { raw.to_string().unwrap_or_default() };
+    // SAFETY: COM allocates returned strings with CoTaskMemAlloc; raw is not used after this.
+    unsafe { CoTaskMemFree(Some(raw.as_ptr() as *const _)) };
+    text
 }
 
 fn describe_device(device: &IMMDevice) -> WinResult<DeviceInfo> {

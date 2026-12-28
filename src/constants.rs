@@ -14,6 +14,10 @@ pub(crate) const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersio
 #[cfg(windows)]
 pub(crate) const EVENTLOG_SOURCE_PATH: &str =
     r"SYSTEM\CurrentControlSet\Services\EventLog\Application\HyperXMicLite";
+/// Machine-wide state of the service: which settings it restores and how it is doing. Below
+/// HKLM\SOFTWARE, where everyone can read and only administrators and services can write.
+#[cfg(windows)]
+pub(crate) const SERVICE_STATE_KEY: &str = r"SOFTWARE\HyperXMicLite\Service";
 #[cfg(windows)]
 pub(crate) const EVENTLOG_TYPES_SUPPORTED: u32 = 0x0007;
 #[cfg(windows)]

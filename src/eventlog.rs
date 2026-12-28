@@ -1,4 +1,4 @@
-use std::{env, process};
+use std::{path::Path, process};
 
 use winreg::{
     RegKey,
@@ -8,6 +8,7 @@ use winreg::{
 use crate::{
     constants::{APP_NAME, EVENTLOG_SOURCE_PATH, EVENTLOG_TYPES_SUPPORTED},
     logging::{json_string, log_event},
+    service::protected_executable_or_install,
 };
 
 pub(crate) fn run_eventlog_command(args: &[String]) {
@@ -17,9 +18,11 @@ pub(crate) fn run_eventlog_command(args: &[String]) {
     }
 
     let result = match args[0].as_str() {
-        "register" => register_event_log_source().map(|path| {
-            println!("Registered Event Viewer source at {path}");
-        }),
+        "register" => protected_executable_or_install()
+            .and_then(|path| register_event_log_source(&path))
+            .map(|path| {
+                println!("Registered Event Viewer source at {path}");
+            }),
         "unregister" => unregister_event_log_source().map(|_| {
             println!("Unregistered Event Viewer source {APP_NAME}.");
         }),
@@ -46,11 +49,10 @@ fn eventlog_usage() {
     );
 }
 
-pub(crate) fn register_event_log_source() -> Result<String, String> {
-    let executable_path = env::current_exe()
-        .map_err(|error| error.to_string())?
-        .display()
-        .to_string();
+/// Make `message_file` the program Event Viewer takes the message texts from. Every
+/// administrator who opens the log loads it, so it must be the protected copy.
+pub(crate) fn register_event_log_source(message_file: &Path) -> Result<String, String> {
+    let executable_path = message_file.display().to_string();
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let (source_key, _) = hklm
         .create_subkey(EVENTLOG_SOURCE_PATH)

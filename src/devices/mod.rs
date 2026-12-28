@@ -83,9 +83,9 @@ impl DeviceSnapshot {
 /// A change in QuadCast S presence.
 #[derive(Clone, PartialEq)]
 pub(crate) enum DeviceEvent {
-    /// The microphone appeared (or was already present at startup).
+    /// The microphone appeared.
     Connected(DeviceSnapshot),
-    /// The microphone went away (or was absent at startup).
+    /// The microphone went away.
     Disconnected(DeviceSnapshot),
     /// Still present, but something about the device set changed — the default endpoint
     /// moved, the lighting interface appeared or was claimed, or an endpoint restated.
@@ -103,20 +103,7 @@ impl DeviceEvent {
 }
 
 /// Classify one probe against the previous one.
-///
-/// `previous` is `None` only for the first probe, which always reports so the GUI starts
-/// from observed hardware rather than assuming the mic is there.
-fn classify_transition(
-    previous: Option<&DeviceSnapshot>,
-    current: &DeviceSnapshot,
-) -> Option<DeviceEvent> {
-    let Some(previous) = previous else {
-        return Some(if current.connected() {
-            DeviceEvent::Connected(current.clone())
-        } else {
-            DeviceEvent::Disconnected(current.clone())
-        });
-    };
+fn classify_transition(previous: &DeviceSnapshot, current: &DeviceSnapshot) -> Option<DeviceEvent> {
     if previous == current {
         return None;
     }
@@ -133,10 +120,18 @@ pub(crate) struct DeviceWatcher {
 }
 
 impl DeviceWatcher {
-    pub(crate) fn start() -> Self {
+    /// Report every change from `initial` on, the snapshot the app has started with.
+    pub(crate) fn start(initial: DeviceSnapshot) -> Self {
         let (sender, events) = mpsc::channel();
-        thread::spawn(move || watch_devices(sender));
+        thread::spawn(move || watch_devices(sender, initial));
         Self { events }
+    }
+
+    /// A watcher without a thread: the test sends the events.
+    #[cfg(test)]
+    pub(crate) fn detached() -> (Self, Sender<DeviceEvent>) {
+        let (sender, events) = mpsc::channel();
+        (Self { events }, sender)
     }
 
     /// Take the next observed transition, if any. Never blocks.
@@ -145,7 +140,7 @@ impl DeviceWatcher {
     }
 }
 
-fn watch_devices(sender: Sender<DeviceEvent>) {
+fn watch_devices(sender: Sender<DeviceEvent>, initial: DeviceSnapshot) {
     let Some(_thread) = backend::prepare_watcher_thread() else {
         return;
     };
@@ -170,10 +165,10 @@ fn watch_devices(sender: Sender<DeviceEvent>) {
         }
     };
 
-    let mut previous: Option<DeviceSnapshot> = None;
+    let mut previous = initial;
     loop {
         let current = probe_devices();
-        if let Some(event) = classify_transition(previous.as_ref(), &current) {
+        if let Some(event) = classify_transition(&previous, &current) {
             log_event(
                 match event {
                     DeviceEvent::Connected(_) => "info",
@@ -192,7 +187,7 @@ fn watch_devices(sender: Sender<DeviceEvent>) {
                 return;
             }
         }
-        previous = Some(current);
+        previous = current;
 
         match wake_receiver.recv_timeout(POLL_INTERVAL) {
             Ok(()) => {
@@ -261,32 +256,20 @@ mod tests {
     }
 
     #[test]
-    fn first_probe_reports_connected_when_mic_is_present() {
-        let event = classify_transition(None, &connected_snapshot());
-        assert!(matches!(event, Some(DeviceEvent::Connected(_))));
-    }
-
-    #[test]
-    fn first_probe_reports_disconnected_when_mic_is_absent() {
-        let event = classify_transition(None, &DeviceSnapshot::default());
-        assert!(matches!(event, Some(DeviceEvent::Disconnected(_))));
-    }
-
-    #[test]
     fn unchanged_snapshot_reports_nothing() {
         let snapshot = connected_snapshot();
-        assert!(classify_transition(Some(&snapshot), &snapshot).is_none());
+        assert!(classify_transition(&snapshot, &snapshot).is_none());
     }
 
     #[test]
     fn plugging_in_reports_connected() {
-        let event = classify_transition(Some(&DeviceSnapshot::default()), &connected_snapshot());
+        let event = classify_transition(&DeviceSnapshot::default(), &connected_snapshot());
         assert!(matches!(event, Some(DeviceEvent::Connected(_))));
     }
 
     #[test]
     fn unplugging_reports_disconnected() {
-        let event = classify_transition(Some(&connected_snapshot()), &DeviceSnapshot::default());
+        let event = classify_transition(&connected_snapshot(), &DeviceSnapshot::default());
         assert!(matches!(event, Some(DeviceEvent::Disconnected(_))));
     }
 
@@ -296,7 +279,7 @@ mod tests {
         current.lighting = None;
         let mut previous = connected_snapshot();
         previous.lighting = Some(lighting_device());
-        let event = classify_transition(Some(&previous), &current);
+        let event = classify_transition(&previous, &current);
         assert!(matches!(event, Some(DeviceEvent::Changed(_))));
     }
 
@@ -304,7 +287,7 @@ mod tests {
     fn lighting_interface_appearing_reports_changed() {
         let mut current = connected_snapshot();
         current.lighting = Some(lighting_device());
-        let event = classify_transition(Some(&connected_snapshot()), &current);
+        let event = classify_transition(&connected_snapshot(), &current);
         assert!(matches!(event, Some(DeviceEvent::Changed(_))));
     }
 
@@ -326,7 +309,7 @@ mod tests {
         };
         assert!(!lingering_hid.connected());
         assert!(matches!(
-            classify_transition(Some(&connected_snapshot()), &lingering_hid),
+            classify_transition(&connected_snapshot(), &lingering_hid),
             Some(DeviceEvent::Disconnected(_))
         ));
     }

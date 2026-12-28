@@ -6,11 +6,11 @@ use windows::{
     Win32::{
         Storage::FileSystem::{
             CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_UNKNOWN, GetFileType, OPEN_EXISTING,
         },
         System::Console::{
-            ATTACH_PARENT_PROCESS, AttachConsole, GetConsoleProcessList, STD_ERROR_HANDLE,
-            STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+            ATTACH_PARENT_PROCESS, AttachConsole, GetConsoleProcessList, GetStdHandle,
+            STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
         },
     },
     core::w,
@@ -25,6 +25,7 @@ use crate::{
     config_cli::run_config_command,
     diagnostics::run_diagnostics_command,
     gui::MicLiteApp,
+    instance::{self, Claim},
     lighting::{
         init_hid_on_this_thread, print_lighting_detection, print_lighting_hid_dump,
         run_hid_monitor, run_level_monitor, run_lighting_effect, run_lighting_save,
@@ -32,6 +33,7 @@ use crate::{
     },
     logging::{install_panic_hook, log_event},
     logs::run_logs_command,
+    paths::app_data_dir,
     startup::run_startup_command,
 };
 #[cfg(windows)]
@@ -134,51 +136,62 @@ fn attach_parent_console() -> bool {
     std::io::stderr().is_terminal()
 }
 
+/// Use the console of the program that started this one, if there is one. A Windows GUI
+/// program gets none by itself.
 #[cfg(windows)]
 fn attach_parent_console() -> bool {
-    let attached =
-        (unsafe { AttachConsole(ATTACH_PARENT_PROCESS).is_ok() }) || attached_to_existing_console();
-    if attached {
-        redirect_stdio_to_console();
+    // SAFETY: AttachConsole takes a process id and no pointers.
+    let attached = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_ok();
+    let has_console = attached || attached_to_existing_console();
+    if has_console {
+        connect_stdio_to_console();
     }
-    attached
+    has_console
 }
 
 #[cfg(windows)]
 fn attached_to_existing_console() -> bool {
     let mut processes = [0u32; 8];
+    // SAFETY: the binding passes the pointer and the length of this live array.
     let count = unsafe { GetConsoleProcessList(&mut processes) };
     count > 1
 }
 
+/// Connect those standard streams to the console that lead nowhere yet. A stream that the
+/// shell has connected to a file or another program stays as it is.
 #[cfg(windows)]
-fn redirect_stdio_to_console() {
-    unsafe {
-        if let Ok(output) = CreateFileW(
-            w!("CONOUT$"),
-            FILE_GENERIC_WRITE.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            None,
-        ) {
-            let _ = SetStdHandle(STD_OUTPUT_HANDLE, output);
-            let _ = SetStdHandle(STD_ERROR_HANDLE, output);
+fn connect_stdio_to_console() {
+    for (stream, console, access) in [
+        (STD_OUTPUT_HANDLE, w!("CONOUT$"), FILE_GENERIC_WRITE.0),
+        (STD_ERROR_HANDLE, w!("CONOUT$"), FILE_GENERIC_WRITE.0),
+        (STD_INPUT_HANDLE, w!("CONIN$"), FILE_GENERIC_READ.0),
+    ] {
+        if leads_somewhere(stream) {
+            continue;
         }
-
-        if let Ok(input) = CreateFileW(
-            w!("CONIN$"),
-            FILE_GENERIC_READ.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            None,
-        ) {
-            let _ = SetStdHandle(STD_INPUT_HANDLE, input);
+        // SAFETY: the name is a static null-terminated string and no other pointer is passed.
+        // The handle stays open for the life of the process, which uses it as its stream.
+        unsafe {
+            let handle = CreateFileW(
+                console,
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            );
+            // There is nowhere to report a failure to: this is about the output itself.
+            let _ = handle.and_then(|handle| SetStdHandle(stream, handle));
         }
     }
+}
+
+#[cfg(windows)]
+fn leads_somewhere(stream: STD_HANDLE) -> bool {
+    // SAFETY: GetStdHandle takes no pointers, and GetFileType reports a handle that is null
+    // or no longer valid as unknown.
+    unsafe { GetStdHandle(stream).is_ok_and(|handle| GetFileType(handle) != FILE_TYPE_UNKNOWN) }
 }
 
 fn startup_info() {
@@ -230,7 +243,7 @@ Usage:\n\
     #[cfg(windows)]
     eprintln!(
         "hyperx-mic-lite eventlog <register|unregister|status>\n\
-  hyperx-mic-lite service <install|uninstall|start|stop|status|run>"
+  hyperx-mic-lite service <install|restore|uninstall|start|stop|status|plan|run>"
     );
     eprintln!(
         "hyperx-mic-lite startup <install|uninstall|status>\n\
@@ -253,6 +266,19 @@ fn platform_event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
     None
 }
 
+/// End this start in favour of the copy that runs, whose window it brings up. A start at
+/// login asked for no window, so it brings up none.
+fn hand_over_to_running_copy(start_minimized: bool) {
+    log_event("info", "gui.start.skipped.already_running", &[]);
+    eprintln!("HyperX Mic Lite is already running.");
+    if start_minimized {
+        return;
+    }
+    if let Err(error) = instance::request_show(&app_data_dir()) {
+        log_event("warn", "gui.instance.show.error", &[("message", error)]);
+    }
+}
+
 /// The GUI is laid out for one fixed window size.
 const WINDOW_SIZE: [f32; 2] = [700.0, 598.0];
 
@@ -271,6 +297,18 @@ pub(crate) fn run_gui(args: &[String]) {
         log_event("info", "gui.start.skipped.login_item_removed", &[]);
         return;
     }
+    let instance = match instance::claim(&app_data_dir()) {
+        Ok(Claim::First(instance)) => Some(instance),
+        Ok(Claim::AlreadyRunning) => {
+            hand_over_to_running_copy(start_minimized);
+            return;
+        }
+        Err(error) => {
+            // The app is worth more than the guarantee that there is only one of it.
+            log_event("warn", "gui.instance.error", &[("message", error)]);
+            None
+        }
+    };
     log_event("info", "gui.start", &[]);
     if let Err(error) = init_hid_on_this_thread() {
         log_event(
@@ -301,7 +339,7 @@ pub(crate) fn run_gui(args: &[String]) {
         options,
         Box::new(|context| {
             crate::gui::theme::apply(&context.egui_ctx);
-            Ok(Box::new(MicLiteApp::new(start_minimized)))
+            Ok(Box::new(MicLiteApp::new(start_minimized, instance)))
         }),
     );
 

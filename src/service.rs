@@ -1,26 +1,51 @@
-use std::{env, ffi::OsString, fs, process, sync::mpsc, thread, time::Duration};
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    process,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use windows_service::{
     define_windows_service,
     service::{
-        ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
-        ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+        Service, ServiceAccess, ServiceControl, ServiceControlAccept, ServiceDependency,
+        ServiceErrorControl, ServiceExitCode, ServiceInfo, ServiceStartType, ServiceState,
+        ServiceStatus, ServiceType,
     },
     service_control_handler::{self, ServiceControlHandlerResult},
     service_dispatcher,
     service_manager::{ServiceManager, ServiceManagerAccess},
 };
+use winreg::{RegKey, enums::HKEY_LOCAL_MACHINE};
 
 use crate::{
     audio::{set_mic_mute, set_mic_volume_percent},
     com::ComApartment,
-    config::{AppConfig, load_or_create_config, save_config},
-    constants::{SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME},
+    config::{AppConfig, ConfigStore, ServiceConfig, load_config_from_path, load_or_create_config},
+    constants::{SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME, SERVICE_STATE_KEY},
     eventlog::register_event_log_source,
     logging::{log_event, log_timestamp},
     model::ServiceHealth,
-    paths::service_health_path,
+    paths::{config_path, program_files_dir, service_health_path},
+    service_support::{
+        RestoreStep, after_restore_attempt, load_restored_config, place_executable,
+        protected_executable, runs_from,
+    },
 };
+
+/// Values of the machine-wide state key.
+const CONFIG_PATH_VALUE: &str = "ConfigPath";
+const HEALTH_VALUE: &str = "Health";
+/// The Windows audio service, without which no endpoint exists yet.
+const AUDIO_SERVICE_NAME: &str = "Audiosrv";
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -47,7 +72,8 @@ pub(crate) fn run_service_command(args: &[String]) {
     }
 
     let result = match args[0].as_str() {
-        "install" => install_windows_service(),
+        "install" => install_windows_service(&args[1..]),
+        "restore" => set_restore_on_startup(&args[1..]),
         "uninstall" | "delete" => uninstall_windows_service(),
         "start" => start_installed_service(),
         "stop" => stop_installed_service(),
@@ -70,7 +96,8 @@ pub(crate) fn run_service_command(args: &[String]) {
 fn service_usage() {
     eprintln!(
         "Usage:\n\
-  hyperx-mic-lite service install\n\
+  hyperx-mic-lite service install [--config <file>]\n\
+  hyperx-mic-lite service restore <on|off>\n\
   hyperx-mic-lite service uninstall\n\
   hyperx-mic-lite service start\n\
   hyperx-mic-lite service stop\n\
@@ -90,15 +117,91 @@ pub(crate) fn service_main(_arguments: Vec<OsString>) {
     }
 }
 
-fn install_windows_service() -> Result<(), String> {
-    let executable_path = env::current_exe().map_err(|error| error.to_string())?;
-    let manager = ServiceManager::local_computer(
-        None::<&str>,
-        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
-    )
-    .map_err(windows_service_error)?;
+/// Install the service, or repair one that is installed already.
+///
+/// The service runs a copy of the program that only administrators can replace, and restores
+/// the settings of the user who installs it: its own account has no settings of its own.
+fn install_windows_service(args: &[String]) -> Result<(), String> {
+    let restored_config = match args {
+        [] => {
+            load_or_create_config().map_err(|error| error.to_string())?;
+            own_config_path()?
+        }
+        [flag, file] if flag == "--config" => {
+            let file = fs::canonicalize(file).map_err(|error| format!("{file}: {error}"))?;
+            load_config_from_path(&file).map_err(|error| error.to_string())?;
+            file
+        }
+        _ => return Err("Usage: hyperx-mic-lite service install [--config <file>]".to_string()),
+    };
+    // A terminal without administrator rights stops here, before anything is changed.
+    let manager =
+        service_manager(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
+    let existing = open_for_repair(&manager)?;
+    let was_running = match &existing {
+        Some(service) => stop_and_wait(service)?,
+        None => false,
+    };
+    let executable = place_and_register(&manager, existing, &restored_config).map_err(|error| {
+        if was_running {
+            format!("{error}\nThe service was stopped for this. Start it with `service start`.")
+        } else {
+            error
+        }
+    })?;
+    if args.is_empty() {
+        update_service_config(true)?;
+    }
+    let event_message_file = register_event_log_source(&executable)?;
+    println!(
+        "Installed {SERVICE_DISPLAY_NAME} as auto-start service. The service and Event Viewer use {event_message_file}. Start it with `service start`."
+    );
+    let restores = load_config_from_path(&restored_config)
+        .is_ok_and(|config| config.service.restore_on_startup);
+    if !restores {
+        let who = if args.is_empty() {
+            "Turn that on"
+        } else {
+            "The user of that settings file turns it on"
+        };
+        println!("It does not restore anything yet. {who} with `service restore on`.");
+    }
+    log_event("info", "service.install", &[]);
+    Ok(())
+}
 
-    let service_info = ServiceInfo {
+/// Copy the program and let the service, a new or the `existing` one, run the copy. Returns
+/// where the copy is.
+fn place_and_register(
+    manager: &ServiceManager,
+    existing: Option<Service>,
+    restored_config: &Path,
+) -> Result<PathBuf, String> {
+    let executable = install_protected_executable()?;
+    let info = service_info(executable.clone());
+    let service = match existing {
+        Some(service) => service.change_config(&info).map(|()| service),
+        None => manager.create_service(
+            &info,
+            ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_STATUS,
+        ),
+    }
+    .map_err(windows_service_error)?;
+    service
+        .set_description(SERVICE_DESCRIPTION)
+        .map_err(windows_service_error)?;
+    write_service_state(CONFIG_PATH_VALUE, &restored_config.display().to_string())?;
+    Ok(executable)
+}
+
+/// This user's settings file without any links in its path, which the service would refuse.
+fn own_config_path() -> Result<PathBuf, String> {
+    let path = config_path();
+    fs::canonicalize(&path).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn service_info(executable_path: PathBuf) -> ServiceInfo {
+    ServiceInfo {
         name: OsString::from(SERVICE_NAME),
         display_name: OsString::from(SERVICE_DISPLAY_NAME),
         service_type: ServiceType::OWN_PROCESS,
@@ -106,26 +209,90 @@ fn install_windows_service() -> Result<(), String> {
         error_control: ServiceErrorControl::Normal,
         executable_path,
         launch_arguments: vec![OsString::from("service-run")],
-        dependencies: vec![],
+        dependencies: vec![ServiceDependency::Service(OsString::from(
+            AUDIO_SERVICE_NAME,
+        ))],
         account_name: None,
         account_password: None,
-    };
+    }
+}
 
-    let service = manager
-        .create_service(
-            &service_info,
-            ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_STATUS,
-        )
-        .map_err(windows_service_error)?;
-    service
-        .set_description(SERVICE_DESCRIPTION)
-        .map_err(windows_service_error)?;
-    let event_message_file = register_event_log_source()?;
-    update_service_config(true)?;
+/// The program copy in Program Files, installed first if there is none. An existing one is
+/// left alone, since a running service keeps it in use.
+pub(crate) fn protected_executable_or_install() -> Result<PathBuf, String> {
+    let installed = protected_executable(&program_files_dir()?);
+    if installed.exists() {
+        return Ok(installed);
+    }
+    install_protected_executable()
+}
+
+/// Copy the running program to Program Files, where only administrators can replace it.
+fn install_protected_executable() -> Result<PathBuf, String> {
+    let source = env::current_exe().map_err(|error| error.to_string())?;
+    let target = protected_executable(&program_files_dir()?);
+    place_executable(&source, &target)?;
+    Ok(target)
+}
+
+/// The installed service, or `None` when there is none.
+fn open_for_repair(manager: &ServiceManager) -> Result<Option<Service>, String> {
+    let access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_STATUS | ServiceAccess::STOP;
+    match manager.open_service(SERVICE_NAME, access) {
+        Ok(service) => Ok(Some(service)),
+        Err(windows_service::Error::Winapi(error))
+            if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(windows_service_error(error)),
+    }
+}
+
+/// Stop the service and wait until its program is no longer in use. Returns whether it ran.
+fn stop_and_wait(service: &Service) -> Result<bool, String> {
+    let state = || {
+        service
+            .query_status()
+            .map(|status| status.current_state)
+            .map_err(windows_service_error)
+    };
+    if state()? == ServiceState::Stopped {
+        return Ok(false);
+    }
+    service.stop().map_err(windows_service_error)?;
+    let started = Instant::now();
+    while state()? != ServiceState::Stopped {
+        if started.elapsed() > STOP_TIMEOUT {
+            return Err("The running service did not stop. Try again later.".to_string());
+        }
+        thread::sleep(STOP_POLL_INTERVAL);
+    }
+    Ok(true)
+}
+
+/// Choose whether the service restores this user's microphone settings at boot.
+fn set_restore_on_startup(args: &[String]) -> Result<(), String> {
+    let restore = match args {
+        [value] if value == "on" => true,
+        [value] if value == "off" => false,
+        _ => return Err("Usage: hyperx-mic-lite service restore <on|off>".to_string()),
+    };
+    change_service_config(|service| ServiceConfig {
+        restore_on_startup: restore,
+        ..service
+    })?;
     println!(
-        "Installed {SERVICE_DISPLAY_NAME} as auto-start service. Event Viewer source uses {event_message_file}."
+        "Restoring the microphone at boot is {}.",
+        if restore { "on" } else { "off" }
     );
-    log_event("info", "service.install", &[]);
+    if let Ok(restored) = read_service_state(CONFIG_PATH_VALUE)
+        && Path::new(&restored) != own_config_path()?
+    {
+        eprintln!(
+            "Warning: this changed your settings, but the installed service uses those in {restored}."
+        );
+    }
     Ok(())
 }
 
@@ -138,13 +305,22 @@ fn uninstall_windows_service() -> Result<(), String> {
         )
         .map_err(windows_service_error)?;
 
-    let status = service.query_status().map_err(windows_service_error)?;
-    if status.current_state != ServiceState::Stopped {
-        let _ = service.stop();
+    // Windows deletes a running service once it stops, so this is no reason to give up.
+    if let Err(error) = stop_and_wait(&service) {
+        eprintln!("{error}");
     }
     service.delete().map_err(windows_service_error)?;
-    update_service_config(false)?;
+    // Without the service, uninstalling cannot be repeated, so the rest must not depend on
+    // the user's settings being valid.
+    remove_service_state()?;
+    if let Err(error) = update_service_config(false) {
+        eprintln!("Warning: the settings still call the service enabled: {error}");
+    }
     println!("Uninstalled {SERVICE_DISPLAY_NAME}. It may disappear after it fully stops.");
+    println!(
+        "Its program copy stays because Event Viewer uses it: {}",
+        protected_executable(&program_files_dir()?).display()
+    );
     log_event("info", "service.uninstall", &[]);
     Ok(())
 }
@@ -169,13 +345,28 @@ fn stop_installed_service() -> Result<(), String> {
 }
 
 fn print_installed_service_status() -> Result<(), String> {
-    let service = open_installed_service(ServiceAccess::QUERY_STATUS)?;
+    let service =
+        open_installed_service(ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG)?;
     let status = service.query_status().map_err(windows_service_error)?;
+    let command_line = service
+        .query_config()
+        .map_err(windows_service_error)?
+        .executable_path
+        .display()
+        .to_string();
+    let protected = runs_from(&program_files_dir()?, &command_line);
+    if !protected {
+        eprintln!(
+            "Warning: the service runs a program outside Program Files that others may be able to replace. Run `service install` again from an elevated terminal."
+        );
+    }
     let output = serde_json::json!({
         "name": SERVICE_NAME,
         "display_name": SERVICE_DISPLAY_NAME,
         "state": service_state_label(status.current_state),
         "pid": status.process_id.unwrap_or(0),
+        "command_line": command_line,
+        "protected_location": protected,
         "ownership": service_ownership_plan_json(),
         "health": read_service_health().ok(),
     });
@@ -234,24 +425,17 @@ pub(crate) fn run_windows_service() -> Result<(), windows_service::Error> {
 
 pub(crate) fn run_service_worker_console() -> Result<(), String> {
     println!("Running service worker in console mode. Press Ctrl+C to stop.");
+    load_or_create_config().map_err(|error| error.to_string())?;
     let mut health = ServiceHealth::new("console_running");
-    restore_service_settings()?;
+    health.restore_on_startup = restore_service_settings(&own_config_path()?)?;
     health.last_restore = Some(log_timestamp());
-    health.restore_on_startup = load_or_create_config()
-        .map(|config| config.service.restore_on_startup)
-        .unwrap_or(false);
-    persist_service_health(&health);
+    write_console_health(&health);
     log_event("info", "service.console.running", &[]);
     loop {
-        thread::sleep(Duration::from_secs(5));
+        thread::sleep(HEARTBEAT_INTERVAL);
         health.heartbeat_count += 1;
         health.updated_at = log_timestamp();
-        persist_service_health(&health);
-        log_event(
-            "info",
-            "service.console.heartbeat",
-            &[("count", health.heartbeat_count.to_string())],
-        );
+        write_console_health(&health);
     }
 }
 
@@ -276,22 +460,11 @@ fn run_service_worker() -> Result<(), windows_service::Error> {
         Duration::from_secs(10),
     )?;
 
+    let started = Instant::now();
+    let settings = restored_config_path();
     let mut health = ServiceHealth::new("starting");
-    health.restore_on_startup = load_or_create_config()
-        .map(|config| config.service.restore_on_startup)
-        .unwrap_or(false);
     persist_service_health(&health);
-
-    if let Err(error) = restore_service_settings() {
-        health.last_error = Some(error.to_string());
-        log_event(
-            "error",
-            "service.restore.error",
-            &[("message", error.to_string())],
-        );
-    } else {
-        health.last_restore = Some(log_timestamp());
-    }
+    let mut restore_pending = attempt_restore(&settings, started, &mut health);
 
     set_service_status(
         &status_handle,
@@ -305,17 +478,15 @@ fn run_service_worker() -> Result<(), windows_service::Error> {
     log_event("info", "service.running", &[]);
 
     loop {
-        match shutdown_rx.recv_timeout(Duration::from_secs(5)) {
+        match shutdown_rx.recv_timeout(HEARTBEAT_INTERVAL) {
             Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if restore_pending {
+                    restore_pending = attempt_restore(&settings, started, &mut health);
+                }
                 health.heartbeat_count += 1;
                 health.updated_at = log_timestamp();
                 persist_service_health(&health);
-                log_event(
-                    "info",
-                    "service.heartbeat",
-                    &[("count", health.heartbeat_count.to_string())],
-                );
             }
         }
     }
@@ -330,37 +501,100 @@ fn run_service_worker() -> Result<(), windows_service::Error> {
     health.updated_at = log_timestamp();
     persist_service_health(&health);
     log_event("info", "service.stopping", &[]);
+    // Everything is written before Windows hears "stopped": it may end the process then, and
+    // an uninstall removes the health report.
+    health.state = "stopped".to_string();
+    health.updated_at = log_timestamp();
+    persist_service_health(&health);
+    log_event("info", "service.stopped", &[]);
     set_service_status(
         &status_handle,
         ServiceState::Stopped,
         0,
         Duration::default(),
-    )?;
-    health.state = "stopped".to_string();
-    health.updated_at = log_timestamp();
-    persist_service_health(&health);
-    log_event("info", "service.stopped", &[]);
-    Ok(())
+    )
 }
 
-fn restore_service_settings() -> Result<(), String> {
-    let _com = ComApartment::init().map_err(|error| error.to_string())?;
-    let config = load_or_create_config().map_err(|error| error.to_string())?;
-    if config.service.restore_on_startup {
-        set_mic_volume_percent(config.audio.mic_volume).map_err(|error| error.to_string())?;
-        set_mic_mute(config.audio.mute_on_app_start).map_err(|error| error.to_string())?;
-        log_event(
-            "info",
-            "service.restore.audio",
-            &[
-                ("mic_volume", config.audio.mic_volume.to_string()),
-                ("muted", config.audio.mute_on_app_start.to_string()),
-            ],
-        );
-    } else {
-        log_event("info", "service.restore.skipped", &[]);
+/// Try to restore the microphone and record the result. Returns whether to try again: at
+/// boot the service can run before Windows has found the microphone.
+fn attempt_restore(settings: &Path, started: Instant, health: &mut ServiceHealth) -> bool {
+    let result = restore_service_settings(settings);
+    let step = after_restore_attempt(result.is_ok(), started.elapsed());
+    match result {
+        Ok(restored) => {
+            health.restore_on_startup = restored;
+            health.last_restore = Some(log_timestamp());
+            health.last_error = None;
+        }
+        Err(error) => {
+            let first_failure = health.last_error.is_none();
+            if first_failure || step == RestoreStep::GiveUp {
+                log_event(
+                    "error",
+                    "service.restore.error",
+                    &[
+                        ("message", error.clone()),
+                        ("retrying", (step == RestoreStep::TryAgain).to_string()),
+                    ],
+                );
+            }
+            health.last_error = Some(error);
+        }
     }
-    Ok(())
+    step == RestoreStep::TryAgain
+}
+
+/// Apply the saved volume and mute if the user asked for it; returns whether they did.
+///
+/// Only ever reads `settings`. The file is in the user's folder, and a service writing there
+/// could be tricked into writing somewhere else.
+fn restore_service_settings(settings: &Path) -> Result<bool, String> {
+    let _com = ComApartment::init().map_err(|error| error.to_string())?;
+    let config = load_restored_config(settings)?;
+    if !config.service.restore_on_startup {
+        log_event("info", "service.restore.skipped", &[]);
+        return Ok(false);
+    }
+    set_mic_volume_percent(config.audio.mic_volume).map_err(|error| error.to_string())?;
+    set_mic_mute(config.audio.mute_on_app_start).map_err(|error| error.to_string())?;
+    log_event(
+        "info",
+        "service.restore.audio",
+        &[
+            ("mic_volume", config.audio.mic_volume.to_string()),
+            ("muted", config.audio.mute_on_app_start.to_string()),
+        ],
+    );
+    Ok(true)
+}
+
+/// The settings file chosen at installation. A service installed by an older version has none
+/// and keeps using its own account's.
+fn restored_config_path() -> PathBuf {
+    read_service_state(CONFIG_PATH_VALUE).map_or_else(|_| config_path(), PathBuf::from)
+}
+
+fn read_service_state(value: &str) -> Result<String, String> {
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(SERVICE_STATE_KEY)
+        .and_then(|key| key.get_value(value))
+        .map_err(|error| format!("HKLM\\{SERVICE_STATE_KEY}\\{value}: {error}"))
+}
+
+fn write_service_state(value: &str, text: &str) -> Result<(), String> {
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+        .create_subkey(SERVICE_STATE_KEY)
+        .and_then(|(key, _)| key.set_value(value, &text))
+        .map_err(|error| format!("HKLM\\{SERVICE_STATE_KEY}\\{value}: {error}"))
+}
+
+fn remove_service_state() -> Result<(), String> {
+    match RegKey::predef(HKEY_LOCAL_MACHINE).delete_subkey_all(SERVICE_STATE_KEY) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("HKLM\\{SERVICE_STATE_KEY}: {error}"))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn set_service_status(
@@ -388,38 +622,62 @@ fn service_manager(access: ServiceManagerAccess) -> Result<ServiceManager, Strin
     ServiceManager::local_computer(None::<&str>, access).map_err(windows_service_error)
 }
 
-fn open_installed_service(
-    access: ServiceAccess,
-) -> Result<windows_service::service::Service, String> {
+fn open_installed_service(access: ServiceAccess) -> Result<Service, String> {
     service_manager(ServiceManagerAccess::CONNECT)?
         .open_service(SERVICE_NAME, access)
         .map_err(windows_service_error)
 }
 
 fn update_service_config(enabled: bool) -> Result<(), String> {
-    let mut config = load_or_create_config().map_err(|error| error.to_string())?;
-    config.service.enabled = enabled;
-    save_config(&config).map_err(|error| error.to_string())
+    change_service_config(|service| ServiceConfig { enabled, ..service })
 }
 
+/// Change the service part of this user's settings and leave the rest as it is.
+fn change_service_config(
+    change: impl FnOnce(ServiceConfig) -> ServiceConfig,
+) -> Result<(), String> {
+    let store = ConfigStore::current_user();
+    // Invalid settings are for the user to repair, not for this command to replace.
+    store.load_or_create().map_err(|error| error.to_string())?;
+    store
+        .update(|stored| {
+            let config = stored.unwrap_or_default();
+            AppConfig {
+                service: change(config.service),
+                ..config
+            }
+        })
+        .map(drop)
+        .map_err(|error| error.to_string())
+}
+
+/// The service's last report, or that of a worker running in a console.
 pub(crate) fn read_service_health() -> Result<ServiceHealth, String> {
     let path = service_health_path();
-    let text = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))
+    let text = read_service_state(HEALTH_VALUE).or_else(|_| {
+        fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))
+    })?;
+    serde_json::from_str(&text).map_err(|error| format!("service health: {error}"))
 }
 
-fn write_service_health(health: &ServiceHealth) -> Result<(), String> {
-    let path = service_health_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
-    }
-    let text = serde_json::to_string_pretty(health).map_err(|error| error.to_string())?;
-    fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))
-}
-
-// Health snapshots are best effort, but a failing write should still leave a trace.
+/// Health reports are best effort, but a failing write should still leave a trace.
 fn persist_service_health(health: &ServiceHealth) {
-    if let Err(error) = write_service_health(health) {
+    let written = serde_json::to_string(health)
+        .map_err(|error| error.to_string())
+        .and_then(|text| write_service_state(HEALTH_VALUE, &text));
+    if let Err(error) = written {
+        log_event("warn", "service.health.write.error", &[("message", error)]);
+    }
+}
+
+fn write_console_health(health: &ServiceHealth) {
+    let path = service_health_path();
+    let written = serde_json::to_string_pretty(health)
+        .map_err(|error| error.to_string())
+        .and_then(|text| {
+            fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))
+        });
+    if let Err(error) = written {
         log_event("warn", "service.health.write.error", &[("message", error)]);
     }
 }
@@ -440,7 +698,9 @@ pub(crate) fn windows_service_error(error: windows_service::Error) -> String {
     match error {
         windows_service::Error::Winapi(io_error) => match io_error.raw_os_error() {
             Some(5) => "Access denied. Run this command from an elevated terminal.".to_string(),
-            Some(1060) => format!("{SERVICE_DISPLAY_NAME} is not installed."),
+            Some(ERROR_SERVICE_DOES_NOT_EXIST) => {
+                format!("{SERVICE_DISPLAY_NAME} is not installed.")
+            }
             _ => format!("{io_error}"),
         },
         other => format!("{other}"),

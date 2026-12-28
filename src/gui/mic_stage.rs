@@ -26,6 +26,7 @@ impl MicLiteApp {
             .hash(&mut hasher);
         self.status_error.hash(&mut hasher);
         self.lighting_device.is_none().hash(&mut hasher);
+        self.muted_on_device().hash(&mut hasher);
         self.input_monitor_alive().hash(&mut hasher);
         // One counter stands in for the whole snapshot, which is not itself hashable.
         self.device_generation.hash(&mut hasher);
@@ -79,6 +80,13 @@ impl MicLiteApp {
             }),
         }
 
+        if self.muted_on_device() {
+            notices.push(UiNotice {
+                severity: NoticeSeverity::Info,
+                message: "Muted on the microphone. Tap its top to unmute it.".to_string(),
+            });
+        }
+
         if self.lighting_device.is_none() {
             notices.push(UiNotice {
                 severity: NoticeSeverity::Warning,
@@ -127,7 +135,7 @@ impl MicLiteApp {
             pattern => pattern.label().to_string(),
         };
         value_row(ui, "Polar pattern", &pattern);
-        let lighting = if self.lighting_cancel.is_some() {
+        let lighting = if self.lighting_run.is_some() {
             if self.lighting.split_layers {
                 "Split layers".to_string()
             } else {
@@ -164,12 +172,12 @@ impl MicLiteApp {
     }
 
     /// How strongly the drawn microphone shows the preview: dark while muted, as the
-    /// hardware is, and dimmed while no stream is running, since then it only previews
+    /// hardware is unless it shows the mute colour, and dimmed while no stream is running, since then it only previews
     /// what Apply would send.
     fn preview_intensity(&self) -> f32 {
-        if self.is_muted() {
+        if self.is_muted() && !self.shows_mute_colour() {
             0.0
-        } else if self.lighting_cancel.is_some() {
+        } else if self.lighting_run.is_some() {
             1.0
         } else {
             Self::PREVIEW_IDLE_INTENSITY

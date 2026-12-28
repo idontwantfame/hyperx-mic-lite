@@ -128,16 +128,16 @@ impl Effect {
         }
     }
 
+    /// The effect with this name, as `as_config` gives it.
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|effect| effect.as_config() == name)
+    }
+
+    /// The saved effect, or Wave for a name this version does not know.
     pub(crate) fn from_config(value: &str) -> Self {
-        match value {
-            "solid" => Self::Solid,
-            "cycle" => Self::Cycle,
-            "pulse" => Self::Pulse,
-            "blink" => Self::Blink,
-            "lightning" => Self::Lightning,
-            "vu_meter" => Self::VuMeter,
-            _ => Self::Wave,
-        }
+        Self::parse(value).unwrap_or(Self::Wave)
     }
 
     pub(crate) fn as_config(self) -> &'static str {
@@ -161,6 +161,8 @@ pub(crate) enum LightTarget {
 }
 
 impl LightTarget {
+    pub(crate) const ALL: [Self; 3] = [Self::All, Self::Top, Self::Bottom];
+
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::All => "All",
@@ -169,12 +171,16 @@ impl LightTarget {
         }
     }
 
+    /// The target with this name, as `as_config` gives it.
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|target| target.as_config() == name)
+    }
+
+    /// The saved target, or the whole microphone for a name this version does not know.
     pub(crate) fn from_config(value: &str) -> Self {
-        match value {
-            "top" => Self::Top,
-            "bottom" => Self::Bottom,
-            _ => Self::All,
-        }
+        Self::parse(value).unwrap_or(Self::All)
     }
 
     pub(crate) fn as_config(self) -> &'static str {

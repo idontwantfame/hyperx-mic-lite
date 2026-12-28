@@ -5,7 +5,9 @@ use std::{
     io::{self, Write},
     panic::PanicHookInfo,
     path::{Path, PathBuf},
-    process, thread,
+    process,
+    sync::atomic::{AtomicU32, Ordering},
+    thread,
 };
 
 #[cfg(windows)]
@@ -20,8 +22,9 @@ use windows::{
 #[cfg(windows)]
 use crate::constants::EVENTLOG_MESSAGE_ID;
 use crate::{
+    log_file::append_line,
     paths::{app_data_dir, config_path, log_file_path},
-    time::unix_timestamp_seconds,
+    time::{unix_time, unix_timestamp_seconds},
 };
 
 /// Crash reports kept in the crashes folder. launchd relaunches the GUI after a crash, so a
@@ -80,7 +83,7 @@ impl PanicReport {
 pub(crate) fn install_panic_hook() {
     std::panic::set_hook(Box::new(|panic_info| {
         let report = PanicReport::capture(panic_info);
-        let report_path = match write_crash_report(&report) {
+        let report_path = match write_crash_report(&app_data_dir().join("crashes"), &report) {
             Ok(path) => path.display().to_string(),
             Err(error) => format!("not written: {error}"),
         };
@@ -98,11 +101,6 @@ pub(crate) fn install_panic_hook() {
 }
 
 pub(crate) fn log_event(level: &str, event: &str, fields: &[(&str, String)]) {
-    let path = log_file_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-
     let mut object = serde_json::Map::new();
     object.insert("ts".to_string(), serde_json::Value::String(log_timestamp()));
     object.insert(
@@ -121,12 +119,11 @@ pub(crate) fn log_event(level: &str, event: &str, fields: &[(&str, String)]) {
         object.insert((*key).to_string(), serde_json::Value::String(value.clone()));
     }
 
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-        // One write per line: `writeln!` may issue several, and lines logged at the same
-        // moment from different threads then interleave into invalid JSON.
-        let line = format!("{}\n", serde_json::Value::Object(object));
-        let _ = file.write_all(line.as_bytes());
-    }
+    // There is nowhere left to report a log that cannot be written.
+    let _ = append_line(
+        &log_file_path(),
+        &format!("{}\n", serde_json::Value::Object(object)),
+    );
 
     // macOS has no Event Viewer counterpart wired up; the log file is the only sink there.
     #[cfg(windows)]
@@ -182,16 +179,18 @@ fn write_windows_event(level: &str, event: &str, fields: &[(&str, String)]) {
     }
 }
 
-fn write_crash_report(report: &PanicReport) -> Result<PathBuf, String> {
-    let dir = app_data_dir().join("crashes");
-    fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    let path = dir.join(format!("panic-{}.json", unix_timestamp_seconds()));
-    fs::write(
-        &path,
-        serde_json::to_string_pretty(&report.to_json()).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| format!("{}: {error}", path.display()))?;
-    if let Err(error) = prune_crash_reports(&dir, CRASH_REPORTS_KEPT) {
+fn write_crash_report(dir: &Path, report: &PanicReport) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let path = dir.join(crash_report_name());
+    let text =
+        serde_json::to_string_pretty(&report.to_json()).map_err(|error| error.to_string())?;
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if let Err(error) = prune_crash_reports(dir, CRASH_REPORTS_KEPT) {
         log_event(
             "warn",
             "app.panic.prune.error",
@@ -201,7 +200,20 @@ fn write_crash_report(report: &PanicReport) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Delete all but the newest `keep` crash reports. Their names carry the Unix time in
+/// A name no other report has, even if several threads or processes crash at once.
+fn crash_report_name() -> String {
+    static WRITTEN: AtomicU32 = AtomicU32::new(0);
+    let now = unix_time();
+    format!(
+        "panic-{}-{:03}-{}-{}.json",
+        now.as_secs(),
+        now.subsec_millis(),
+        process::id(),
+        WRITTEN.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Delete all but the newest `keep` crash reports. Their names begin with the Unix time in
 /// seconds, which stays ten digits long until 2286, so name order is age order.
 fn prune_crash_reports(dir: &Path, keep: usize) -> io::Result<()> {
     // An entry that cannot be read cannot be deleted either; skip it rather than stop.
@@ -286,6 +298,30 @@ mod tests {
             file_names(dir.path()),
             ["panic-1000000001.json", "panic-1000000003.json"]
         );
+    }
+
+    #[test]
+    fn crashes_in_the_same_second_each_keep_their_report() {
+        let dir = TempDir::new();
+        let report = |message: &str| PanicReport {
+            message: message.to_string(),
+            location: String::new(),
+            thread: String::new(),
+            backtrace: String::new(),
+        };
+
+        for message in ["first", "second", "third"] {
+            write_crash_report(dir.path(), &report(message)).expect("write");
+        }
+
+        assert_eq!(file_names(dir.path()).len(), 3);
+    }
+
+    #[test]
+    fn new_report_names_sort_after_those_of_earlier_versions() {
+        let earlier = "panic-1794307463.json".to_string();
+
+        assert!(crash_report_name() > earlier);
     }
 
     #[test]
