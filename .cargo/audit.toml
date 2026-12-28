@@ -1,0 +1,12 @@
+# Read by `cargo audit`. Every entry needs a reason and a condition for removing it.
+[advisories]
+ignore = [
+    # rustls-webpki 0.102.8. rumqttc 0.25.1, the latest release, requires this version but
+    # only uses its error type; certificates are checked by the current 0.103 release that
+    # rustls uses. Remove these once rumqttc moves on.
+    "RUSTSEC-2026-0049",
+    "RUSTSEC-2026-0098",
+    "RUSTSEC-2026-0099",
+    "RUSTSEC-2026-0104",
+    "RUSTSEC-2026-0382",
+]
