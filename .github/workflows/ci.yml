@@ -5,6 +5,13 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+env:
+  # Raised on purpose, so a new compiler or lint cannot break the build by itself.
+  RUST_VERSION: "1.99.1"
+
 jobs:
   windows:
     name: Windows
@@ -12,18 +19,20 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal --component rustfmt,clippy
+          rustup default $env:RUST_VERSION
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Check
-        run: cargo check --all-targets --locked
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Test
         run: cargo test --all-targets --locked
@@ -32,7 +41,7 @@ jobs:
         run: cargo build --release --locked
 
       - name: Upload executable
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: target/release/hyperx-mic-lite.exe
           archive: false
@@ -45,21 +54,26 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_VERSION"
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Check
-        run: cargo check --all-targets --locked
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Test
         run: cargo test --all-targets --locked
+
+      - name: Check release script
+        run: scripts/release-version-test.sh
 
       - name: Build app bundle
         run: scripts/bundle-macos.sh --zip
@@ -67,7 +81,7 @@ jobs:
       # Uploaded as the ditto zip itself: GitHub's own artifact zip would drop the
       # executable bit from the app inside.
       - name: Upload app bundle
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: dist/*.zip
           archive: false

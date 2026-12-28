@@ -26,47 +26,72 @@ on:
         default: false
         type: boolean
 
+# Only the publish job may change the repository, and it runs no code from dependencies.
 permissions:
-  contents: write
+  contents: read
+
+# Two releases at once would pick the same version.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: "1.99.1"
 
 jobs:
   index:
     name: Index Workflow
     if: github.event_name == 'push'
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
+    permissions: {}
     steps:
       - name: Indexed
         run: echo "Release workflow is available from workflow_dispatch."
 
-  macos:
-    name: Build macOS App
+  prepare:
+    name: Choose Commit And Version
     if: github.event_name == 'workflow_dispatch'
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.plan.outputs.commit }}
+      version: ${{ steps.plan.outputs.version }}
+      next_snapshot: ${{ steps.plan.outputs.next_snapshot }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: master
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Sync Master
-        run: |
-          git fetch origin master
-          git checkout -B master origin/master
+      - name: Plan
+        id: plan
+        env:
+          NEXT_VERSION: ${{ inputs.next_version }}
+        # Named, because only then does a failure on the left of a pipe stop the step.
+        shell: bash
+        run: scripts/release-version.sh plan "$NEXT_VERSION" | tee -a "$GITHUB_OUTPUT"
 
-      - name: Resolve Version
-        run: |
-          snapshot="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
-          if [[ ! "$snapshot" =~ ^[0-9]+\.[0-9]+\.[0-9]+-SNAPSHOT$ ]]; then
-            echo "Cargo.toml version '$snapshot' is not a release snapshot." >&2
-            exit 1
-          fi
-          echo "HYPERX_BUILD_VERSION=${snapshot%-SNAPSHOT}" >> "$GITHUB_ENV"
+  macos:
+    name: Build macOS App
+    needs: prepare
+    runs-on: macos-latest
+    env:
+      HYPERX_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal \
+            --target aarch64-apple-darwin,x86_64-apple-darwin
+          rustup default "$RUST_VERSION"
 
       - name: Test
         run: cargo test --all-targets --locked
@@ -80,78 +105,32 @@ jobs:
           done
 
       - name: Upload Workflow Artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: macos-release
+          name: release-macos
+          if-no-files-found: error
           path: |
             dist/*.zip
             dist/*.zip.sha256
 
-  release:
-    name: Build And Publish
-    if: github.event_name == 'workflow_dispatch'
-    needs: macos
+  windows:
+    name: Build Windows Program
+    needs: prepare
     runs-on: windows-latest
+    env:
+      HYPERX_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Sync Master
-        shell: pwsh
-        run: |
-          git fetch origin master
-          git checkout -B master origin/master
-
-      - name: Resolve Version
-        id: version
-        shell: pwsh
-        run: |
-          $toml = Get-Content Cargo.toml -Raw
-          if ($toml -notmatch '(?m)^version\s*=\s*"([^"]+)"\s*$') {
-            throw "Cargo.toml does not contain a package version."
-          }
-          $snapshotVersion = $Matches[1]
-          if ($snapshotVersion -notmatch '^(\d+)\.(\d+)\.(\d+)-SNAPSHOT$') {
-            throw "Cargo.toml version '$snapshotVersion' is not a release snapshot. Use values like 1.1.2-SNAPSHOT."
-          }
-
-          $major = [int]$Matches[1]
-          $minor = [int]$Matches[2]
-          $patch = [int]$Matches[3]
-          $version = "$major.$minor.$patch"
-          $nextVersion = switch ("${{ inputs.next_version }}") {
-            "patch" { "$major.$minor.$($patch + 1)-SNAPSHOT" }
-            "minor" { "$major.$($minor + 1).0-SNAPSHOT" }
-            "major" { "$($major + 1).0.0-SNAPSHOT" }
-            default { throw "Unsupported next_version '${{ inputs.next_version }}'." }
-          }
-
-          $existingTag = git tag --list "v$version"
-          if ($existingTag) {
-            throw "Tag v$version already exists."
-          }
-
-          "release_version=$version" >> $env:GITHUB_OUTPUT
-          "next_snapshot_version=$nextVersion" >> $env:GITHUB_OUTPUT
-          "HYPERX_BUILD_VERSION=$version" >> $env:GITHUB_ENV
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-
-      - name: Set Release Version
-        shell: pwsh
         run: |
-          $version = "${{ steps.version.outputs.release_version }}"
-          $toml = Get-Content Cargo.toml -Raw
-          $toml = $toml -replace '(?m)^version\s*=\s*"[^"]+"\s*$', "version = `"$version`""
-          Set-Content Cargo.toml -Value $toml -NoNewline
-          cargo check --all-targets
+          rustup toolchain install $env:RUST_VERSION --profile minimal --component rustfmt
+          rustup default $env:RUST_VERSION
 
       - name: Format Check
         run: cargo fmt --all -- --check
@@ -163,75 +142,107 @@ jobs:
         run: cargo build --release --locked
 
       - name: Package
-        id: package
         shell: pwsh
         run: |
-          $version = "${{ steps.version.outputs.release_version }}"
-          $name = "hyperx-mic-lite-v$version-windows-x86_64-msvc"
-          if (Test-Path "dist") { Remove-Item "dist" -Recurse -Force }
-          $dist = Join-Path $PWD "dist\$name"
-          New-Item -ItemType Directory -Force -Path $dist | Out-Null
-          Copy-Item "target\release\hyperx-mic-lite.exe" $dist
+          $name = "hyperx-mic-lite-v$env:HYPERX_BUILD_VERSION-windows-x86_64-msvc"
+          $folder = Join-Path $PWD "dist\$name"
+          New-Item -ItemType Directory -Force -Path $folder | Out-Null
+          Copy-Item "target\release\hyperx-mic-lite.exe" $folder
           $zip = Join-Path $PWD "dist\$name.zip"
-          if (Test-Path $zip) { Remove-Item $zip }
-          Compress-Archive -Path "$dist\*" -DestinationPath $zip
+          Compress-Archive -Path "$folder\*" -DestinationPath $zip
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          $checksum = "$hash  $name.zip"
-          Set-Content -Path "$zip.sha256" -Value $checksum
-          "zip=$zip" >> $env:GITHUB_OUTPUT
-          "sha=$zip.sha256" >> $env:GITHUB_OUTPUT
-          "asset_name=$name.zip" >> $env:GITHUB_OUTPUT
-
-      - name: Download macOS App
-        uses: actions/download-artifact@v8
-        with:
-          name: macos-release
-          path: dist-macos
-
-      - name: Commit Release Version
-        shell: pwsh
-        run: |
-          $version = "${{ steps.version.outputs.release_version }}"
-          git config user.name "anonymous"
-          git config user.email "anonymous@example.invalid"
-          git add Cargo.toml Cargo.lock
-          git commit -m "Release v$version"
-          git pull --rebase origin master
-          git tag -a "v$version" -m "Release v$version"
-          git push origin HEAD:master
-          git push origin "v$version"
+          # A plain line feed, so that `sha256sum --check` accepts the file.
+          Set-Content -Path "$zip.sha256" -Value "$hash  $name.zip`n" -NoNewline
 
       - name: Upload Workflow Artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ steps.package.outputs.asset_name }}
+          name: release-windows
+          if-no-files-found: error
           path: |
-            ${{ steps.package.outputs.zip }}
-            ${{ steps.package.outputs.sha }}
+            dist/*.zip
+            dist/*.zip.sha256
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3
+  publish:
+    name: Publish
+    needs: [prepare, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          tag_name: v${{ steps.version.outputs.release_version }}
-          name: HyperX Mic Lite v${{ steps.version.outputs.release_version }}
-          draft: ${{ inputs.draft }}
-          prerelease: ${{ inputs.prerelease }}
-          generate_release_notes: true
-          files: |
-            ${{ steps.package.outputs.zip }}
-            ${{ steps.package.outputs.sha }}
-            dist-macos/*
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 0
 
-      - name: Start Next Snapshot
-        shell: pwsh
+      - name: Download Builds
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-files
+
+      - name: Verify Checksums
+        working-directory: release-files
+        run: sha256sum --check --strict -- *.sha256
+
+      # GitHub offers attestations to private repositories only on its Enterprise plan.
+      - name: Attest Origin
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-files/*.zip
+
+      # Only this run can have pushed the tag, since planning stops when it exists. Then an
+      # earlier attempt got that far and just the release is left to publish. Without a tag,
+      # a release of that name is a draft that a cancelled run left behind.
+      - name: Check Earlier Attempt
+        id: earlier
         run: |
-          git pull --rebase origin master
-          $version = "${{ steps.version.outputs.next_snapshot_version }}"
-          $toml = Get-Content Cargo.toml -Raw
-          $toml = $toml -replace '(?m)^version\s*=\s*"[^"]+"\s*$', "version = `"$version`""
-          Set-Content Cargo.toml -Value $toml -NoNewline
-          cargo check --all-targets
-          git add Cargo.toml Cargo.lock
-          git commit -m "Start v$version"
-          git pull --rebase origin master
-          git push origin HEAD:master
+          tag="$(git ls-remote --tags origin "refs/tags/v$VERSION")"
+          if [[ -n "$tag" ]]; then
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+          elif gh release view "v$VERSION" > /dev/null 2>&1; then
+            gh release delete "v$VERSION" --yes
+          fi
+
+      # Nobody sees the draft. It proves that the files are complete and uploaded before the
+      # version, its tag and the release become visible.
+      - name: Upload Draft Release
+        if: steps.earlier.outputs.pushed != 'true'
+        env:
+          PRERELEASE: ${{ inputs.prerelease }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          gh release create "v$VERSION" release-files/* --draft --prerelease="$PRERELEASE" \
+            --target "$COMMIT" --title "HyperX Mic Lite v$VERSION" --generate-notes
+
+      # Fails without changing anything when master has moved since the builds started.
+      - name: Push Version And Tag
+        if: steps.earlier.outputs.pushed != 'true'
+        env:
+          NEXT_SNAPSHOT: ${{ needs.prepare.outputs.next_snapshot }}
+        run: |
+          git config user.name "anonymous"
+          git config user.email "anonymous@example.invalid"
+          scripts/release-version.sh commit "$VERSION" "$NEXT_SNAPSHOT"
+          git push --atomic origin HEAD:master "v$VERSION"
+
+      - name: Remove Unused Draft
+        if: failure() || cancelled()
+        run: |
+          tag="$(git ls-remote --tags origin "refs/tags/v$VERSION")"
+          if [[ -z "$tag" ]]; then
+            gh release delete "v$VERSION" --yes || echo "There is no draft to remove."
+          fi
+
+      - name: Publish Release
+        if: ${{ !inputs.draft }}
+        run: gh release edit "v$VERSION" --draft=false
