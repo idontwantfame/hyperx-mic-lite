@@ -29,6 +29,13 @@ const MIC: FakeMic = FakeMic {
 };
 /// A peak well above what the noise of a quiet room reaches.
 const SPEECH_PEAK: f32 = 0.5;
+/// The noise of a quiet room. The same sound gives much smaller peaks on Windows, see
+/// `vu_target_level`; there, this is an assumption that fits its scale.
+#[cfg(windows)]
+const QUIET_NOISE_PEAK: f32 = 0.0001;
+/// The loudest peak measured in a quiet room.
+#[cfg(target_os = "macos")]
+const QUIET_NOISE_PEAK: f32 = 0.0024;
 
 fn unplugged() -> DeviceSnapshot {
     DeviceSnapshot::default()
@@ -300,7 +307,7 @@ fn a_single_knock_or_quiet_noise_does_not_end_the_muted_display() {
     fixture.hear(SPEECH_PEAK, 1);
     fixture.hear(0.0, 1);
     fixture.hear(SPEECH_PEAK, 2);
-    fixture.hear(0.001, 10);
+    fixture.hear(QUIET_NOISE_PEAK, 10);
 
     assert!(fixture.app.is_muted());
 }
